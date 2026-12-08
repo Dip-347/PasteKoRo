@@ -1,3 +1,4 @@
+import { Link } from 'react-router-dom'
 import {
   ArrowRight,
   FileText,
@@ -7,15 +8,10 @@ import {
   UploadCloud,
 } from 'lucide-react'
 import { DROP_LIMITS } from '../../constants/appConfig'
-import type { PlannedFeatureAction } from '../../types/drop'
-
-interface ActionCardsProps {
-  onSelectAction: (action: PlannedFeatureAction) => void
-}
 
 const CODE_SLOTS = ['4', '8', '2', '9', '1', '5'] as const
 
-export function ActionCards({ onSelectAction }: ActionCardsProps) {
+export function ActionCards() {
   return (
     <section
       aria-label="Primary PasteKoRo actions"
@@ -58,9 +54,8 @@ export function ActionCards({ onSelectAction }: ActionCardsProps) {
           </div>
 
           <div className="mt-7">
-            <button
-              type="button"
-              onClick={() => onSelectAction('create-drop')}
+            <Link
+              to="/create"
               className="inline-flex w-full items-center justify-center gap-2 rounded-2xl bg-indigo-600 px-5 py-3.5 text-sm font-semibold text-white shadow-sm shadow-indigo-600/25 transition-all hover:bg-indigo-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-2"
             >
               <span>Create a Drop</span>
@@ -68,7 +63,7 @@ export function ActionCards({ onSelectAction }: ActionCardsProps) {
                 className="h-4 w-4 transition-transform duration-200 group-hover:translate-x-0.5"
                 aria-hidden="true"
               />
-            </button>
+            </Link>
             <p className="mt-3 text-center text-xs text-slate-500">
               Max {DROP_LIMITS.maxFileSizeMB} MB per file · Auto-deletes in{' '}
               {DROP_LIMITS.expirationDays} days
@@ -116,9 +111,8 @@ export function ActionCards({ onSelectAction }: ActionCardsProps) {
           </div>
 
           <div className="mt-7">
-            <button
-              type="button"
-              onClick={() => onSelectAction('find-drop')}
+            <Link
+              to="/find"
               className="inline-flex w-full items-center justify-center gap-2 rounded-2xl border border-indigo-200 bg-indigo-50/70 px-5 py-3.5 text-sm font-semibold text-indigo-700 transition-all hover:border-indigo-300 hover:bg-indigo-100/80 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-2"
             >
               <span>Find a Drop</span>
@@ -126,7 +120,7 @@ export function ActionCards({ onSelectAction }: ActionCardsProps) {
                 className="h-4 w-4 transition-transform duration-200 group-hover:translate-x-0.5"
                 aria-hidden="true"
               />
-            </button>
+            </Link>
             <p className="mt-3 text-center text-xs text-slate-500">
               View text, preview supported files, or download all as ZIP
             </p>

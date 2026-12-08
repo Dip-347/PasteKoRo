@@ -17,3 +17,30 @@ export const DROP_LIMITS = {
   accessCodeLength: 6,
   videoSupported: false,
 } as const
+
+export const BLOCKED_VIDEO_EXTENSIONS = [
+  '.mp4',
+  '.mov',
+  '.avi',
+  '.mkv',
+  '.webm',
+  '.flv',
+  '.wmv',
+  '.m4v',
+  '.3gp',
+  '.mpeg',
+  '.mpg',
+  '.ogv',
+] as const
+
+export const PREVIEWABLE_IMAGE_MIME_TYPES = [
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+  'image/gif',
+] as const
+
+export const PREVIEWABLE_DOCUMENT_MIME_TYPES = [
+  'application/pdf',
+  'text/plain',
+] as const

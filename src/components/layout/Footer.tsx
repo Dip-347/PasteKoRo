@@ -1,3 +1,4 @@
+import { Link } from 'react-router-dom'
 import { ShieldAlert } from 'lucide-react'
 import { APP_META, DROP_LIMITS } from '../../constants/appConfig'
 import { BrandLogo } from '../common/BrandLogo'
@@ -17,15 +18,21 @@ export function Footer() {
           </div>
 
           <div className="flex flex-wrap gap-x-8 gap-y-3 text-sm font-medium text-slate-600">
-            <a href="#top" className="transition-colors hover:text-indigo-600">
+            <Link to="/" className="transition-colors hover:text-indigo-600">
               Home
-            </a>
-            <a href="#how-it-works" className="transition-colors hover:text-indigo-600">
+            </Link>
+            <Link to="/create" className="transition-colors hover:text-indigo-600">
+              Create a Drop
+            </Link>
+            <Link to="/find" className="transition-colors hover:text-indigo-600">
+              Find a Drop
+            </Link>
+            <Link to="/#how-it-works" className="transition-colors hover:text-indigo-600">
               How It Works
-            </a>
-            <a href="#about" className="transition-colors hover:text-indigo-600">
+            </Link>
+            <Link to="/#about" className="transition-colors hover:text-indigo-600">
               About
-            </a>
+            </Link>
           </div>
         </div>
 

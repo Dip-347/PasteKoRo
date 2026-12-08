@@ -1,3 +1,4 @@
+import { Link } from 'react-router-dom'
 import { APP_META } from '../../constants/appConfig'
 
 interface BrandLogoProps {
@@ -6,9 +7,9 @@ interface BrandLogoProps {
 
 export function BrandLogo({ showTagline = false }: BrandLogoProps) {
   return (
-    <a
-      href="#top"
-      className="group inline-flex items-center gap-2.5 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-2 rounded-lg"
+    <Link
+      to="/"
+      className="group inline-flex items-center gap-2.5 rounded-lg focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-2"
       aria-label={`${APP_META.name} — ${APP_META.tagline}`}
     >
       <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-indigo-600 to-violet-600 text-white shadow-sm shadow-indigo-600/25 transition-transform duration-200 group-hover:scale-105">
@@ -38,6 +39,6 @@ export function BrandLogo({ showTagline = false }: BrandLogoProps) {
           </span>
         )}
       </span>
-    </a>
+    </Link>
   )
 }
