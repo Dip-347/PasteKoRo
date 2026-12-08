@@ -1,5 +1,9 @@
 import { logEvent } from '../lib/logger'
 import { jsonResponse } from '../lib/response'
+import {
+  checkBucketHealth,
+  isSupabaseStorageConfigured,
+} from '../lib/supabaseStorage'
 import type { WorkerEnv } from '../types'
 
 interface TableRow {
@@ -31,14 +35,24 @@ export async function handleHealthCheck(
     })
   }
 
-  let r2Status: 'ok' | 'pending_activation' | 'error' = 'pending_activation'
-  if (env.STORAGE) {
+  let storageStatus: 'ok' | 'pending_secret' | 'error' = 'pending_secret'
+  let bucketPrivate: boolean | null = null
+
+  if (isSupabaseStorageConfigured(env)) {
     try {
-      await env.STORAGE.list({ limit: 1 })
-      r2Status = 'ok'
+      const bucketCheck = await checkBucketHealth(env)
+      if (bucketCheck.ok) {
+        bucketPrivate = bucketCheck.bucket.public === false
+        storageStatus = bucketPrivate ? 'ok' : 'error'
+      } else {
+        storageStatus = 'error'
+        logEvent('error', 'health.supabase_storage_check_failed', {
+          status: bucketCheck.status,
+        })
+      }
     } catch (error) {
-      r2Status = 'error'
-      logEvent('error', 'health.r2_check_failed', {
+      storageStatus = 'error'
+      logEvent('error', 'health.supabase_storage_exception', {
         message: error instanceof Error ? error.message : 'unknown_error',
       })
     }
@@ -48,7 +62,11 @@ export async function handleHealthCheck(
     migratedTables.includes(table),
   )
 
-  const overallOk = d1Status === 'ok' && schemaReady && r2Status !== 'error'
+  const overallOk =
+    d1Status === 'ok' &&
+    schemaReady &&
+    storageStatus !== 'error' &&
+    Boolean(env.ACCESS_CODE_HMAC_SECRET)
 
   return jsonResponse(
     {
@@ -56,22 +74,27 @@ export async function handleHealthCheck(
       service: 'pastekoro-api',
       environment: env.ENVIRONMENT ?? 'unknown',
       timestampUtc: new Date().toISOString(),
+      limits: {
+        maxFileSizeBytes: Number(env.MAX_FILE_SIZE_BYTES ?? '52428800'),
+        maxDropSizeBytes: Number(env.MAX_DROP_SIZE_BYTES ?? '209715200'),
+        expirationDays: Number(env.DROP_EXPIRATION_DAYS ?? '7'),
+      },
       bindings: {
         d1: {
           status: d1Status,
           schemaReady,
           tables: migratedTables,
         },
-        r2: {
-          status: r2Status,
-          bucketName: env.R2_BUCKET_NAME ?? 'pastekoro-storage',
+        storage: {
+          provider: 'supabase-storage',
+          status: storageStatus,
+          bucketName: env.SUPABASE_STORAGE_BUCKET ?? 'pastekoro-storage',
+          private: bucketPrivate,
         },
       },
       secretsConfigured: {
         accessCodeHmacSecret: Boolean(env.ACCESS_CODE_HMAC_SECRET),
-        r2S3Credentials: Boolean(
-          env.R2_ACCOUNT_ID && env.R2_ACCESS_KEY_ID && env.R2_SECRET_ACCESS_KEY,
-        ),
+        supabaseServiceRoleKey: Boolean(env.SUPABASE_SERVICE_ROLE_KEY),
       },
     },
     overallOk ? 200 : 503,

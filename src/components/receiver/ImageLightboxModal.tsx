@@ -76,7 +76,7 @@ export function ImageLightboxModal({
             />
           ) : (
             <p className="py-12 text-sm text-slate-400">
-              Image preview is unavailable until backend R2 streaming is connected.
+              Image preview is currently unavailable.
             </p>
           )}
         </div>

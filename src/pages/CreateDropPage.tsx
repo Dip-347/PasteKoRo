@@ -3,13 +3,10 @@ import { Link, useNavigate } from 'react-router-dom'
 import {
   AlertCircle,
   ArrowLeft,
-  CheckCircle2,
   Clock,
-  Eye,
   FileText,
   FolderArchive,
   Image,
-  Info,
   Loader2,
   Sparkles,
 } from 'lucide-react'
@@ -19,7 +16,7 @@ import { PhotoBlockCard } from '../components/create/PhotoBlockCard'
 import { TextBlockCard } from '../components/create/TextBlockCard'
 import { PageLayout } from '../components/layout/PageLayout'
 import { DROP_LIMITS } from '../constants/appConfig'
-import { dropApiService } from '../services/dropApi'
+import { dropApiService, uploadFileToSignedUrl } from '../services/dropApi'
 import type {
   ContentBlockType,
   DraftContentBlock,
@@ -60,7 +57,7 @@ const INITIAL_OPTIONS: Array<{
     type: 'image',
     title: 'Upload Photos',
     description: 'Select multiple photos with live previews before generating.',
-    hint: 'Auto-compressed before upload',
+    hint: `Max ${DROP_LIMITS.maxFileSizeMB} MB per photo`,
     icon: Image,
     iconBg: 'bg-violet-50 text-violet-600',
     hoverBorder: 'hover:border-violet-300',
@@ -81,11 +78,8 @@ export function CreateDropPage() {
   const [blocks, setBlocks] = useState<DraftContentBlock[]>([])
   const [showValidation, setShowValidation] = useState(false)
   const [isSubmitting, setIsSubmitting] = useState(false)
-  const [submitBanner, setSubmitBanner] = useState<{
-    tone: 'info' | 'error'
-    title: string
-    message: string
-  } | null>(null)
+  const [submitProgressText, setSubmitProgressText] = useState('')
+  const [submitError, setSubmitError] = useState<string | null>(null)
 
   const previewUrlsRef = useRef<Set<string>>(new Set())
 
@@ -106,7 +100,7 @@ export function CreateDropPage() {
 
   const handleAddBlock = (type: ContentBlockType) => {
     setBlocks((prev) => [...prev, createEmptyBlock(type)])
-    setSubmitBanner(null)
+    setSubmitError(null)
   }
 
   const handleMoveBlock = (index: number, direction: 'up' | 'down') => {
@@ -126,7 +120,7 @@ export function CreateDropPage() {
       }
       return removeBlockById(prev, blockId)
     })
-    setSubmitBanner(null)
+    setSubmitError(null)
   }
 
   const handleUpdateTextBlock = (
@@ -140,7 +134,25 @@ export function CreateDropPage() {
           : block,
       ),
     )
-    setSubmitBanner(null)
+    setSubmitError(null)
+  }
+
+  const updateItemState = (
+    blockId: string,
+    itemId: string,
+    updates: Partial<DraftFileItem>,
+  ) => {
+    setBlocks((prev) =>
+      prev.map((block) => {
+        if (block.id !== blockId || block.type === 'text') return block
+        return {
+          ...block,
+          items: block.items.map((item) =>
+            item.id === itemId ? { ...item, ...updates } : item,
+          ),
+        }
+      }),
+    )
   }
 
   const handleAddFilesToBlock = (
@@ -187,7 +199,7 @@ export function CreateDropPage() {
             : block,
         ),
       )
-      setSubmitBanner(null)
+      setSubmitError(null)
     }
 
     return errors
@@ -208,28 +220,21 @@ export function CreateDropPage() {
         }
       }),
     )
-    setSubmitBanner(null)
+    setSubmitError(null)
   }
 
   const handleRetryFileItem = (blockId: string, itemId: string) => {
-    setBlocks((prev) =>
-      prev.map((block) => {
-        if (block.id !== blockId || block.type === 'text') return block
-        return {
-          ...block,
-          items: block.items.map((item) =>
-            item.id === itemId
-              ? { ...item, status: 'ready', progressPercent: 0, errorMessage: undefined }
-              : item,
-          ),
-        }
-      }),
-    )
+    updateItemState(blockId, itemId, {
+      status: 'ready',
+      progressPercent: 0,
+      errorMessage: undefined,
+    })
+    setSubmitError(null)
   }
 
   const handleGenerateAccessCode = async () => {
     setShowValidation(true)
-    setSubmitBanner(null)
+    setSubmitError(null)
 
     const currentValidation = validateDropDraft(blocks)
     if (!currentValidation.isValid) {
@@ -237,45 +242,134 @@ export function CreateDropPage() {
     }
 
     setIsSubmitting(true)
-    const initResult = await dropApiService.initDrop()
-    setIsSubmitting(false)
+    setSubmitProgressText('Initializing Drop...')
 
+    const initResult = await dropApiService.initDrop()
     if (!initResult.ok) {
-      if (initResult.error.code === 'BACKEND_NOT_CONFIGURED') {
-        setSubmitBanner({
-          tone: 'info',
-          title: 'Validation passed — Backend storage connects in Phases 3–5',
-          message: `Your Drop passed all checks (${blocks.length} ${
-            blocks.length === 1 ? 'block' : 'blocks'
-          }, ${currentValidation.validItemCount} ${
-            currentValidation.validItemCount === 1 ? 'item' : 'items'
-          }, ${formatBytes(currentValidation.totalSizeBytes)}). Real R2 uploads and 6-digit access code generation are not active yet, so no data was uploaded or saved.`,
-        })
+      setIsSubmitting(false)
+      setSubmitProgressText('')
+      setSubmitError(initResult.error.message)
+      return
+    }
+
+    const session = {
+      dropId: initResult.data.dropId,
+      uploadSessionId: initResult.data.uploadSessionId,
+      sessionToken: initResult.data.sessionToken,
+    }
+
+    const abortAndFail = async (message: string) => {
+      await dropApiService.abortPendingDrop(session)
+      setIsSubmitting(false)
+      setSubmitProgressText('')
+      setSubmitError(message)
+    }
+
+    try {
+      for (let blockIndex = 0; blockIndex < blocks.length; blockIndex += 1) {
+        const block = blocks[blockIndex]
+
+        if (block.type === 'text') {
+          setSubmitProgressText(`Saving text block #${blockIndex + 1}...`)
+          const textRes = await dropApiService.uploadTextBlock({
+            ...session,
+            blockOrder: blockIndex,
+            itemOrder: 0,
+            title: block.title.trim() || undefined,
+            textContent: block.content,
+          })
+
+          if (!textRes.ok) {
+            await abortAndFail(textRes.error.message)
+            return
+          }
+          continue
+        }
+
+        for (let itemIndex = 0; itemIndex < block.items.length; itemIndex += 1) {
+          const item = block.items[itemIndex]
+          setSubmitProgressText(`Uploading "${item.name}"...`)
+          updateItemState(block.id, item.id, {
+            status: 'uploading',
+            progressPercent: 5,
+            errorMessage: undefined,
+          })
+
+          const authRes = await dropApiService.createUploadAuthorization({
+            ...session,
+            contentType: block.type,
+            blockOrder: blockIndex,
+            itemOrder: itemIndex,
+            filename: item.name,
+            mimeType: item.mimeType,
+            sizeBytes: item.sizeBytes,
+          })
+
+          if (!authRes.ok) {
+            updateItemState(block.id, item.id, {
+              status: 'error',
+              errorMessage: authRes.error.message,
+            })
+            await abortAndFail(authRes.error.message)
+            return
+          }
+
+          const uploadRes = await uploadFileToSignedUrl(
+            authRes.data.uploadUrl,
+            item.file,
+            authRes.data.contentType,
+            (percent) => {
+              updateItemState(block.id, item.id, {
+                status: 'uploading',
+                progressPercent: percent,
+              })
+            },
+          )
+
+          if (!uploadRes.ok) {
+            updateItemState(block.id, item.id, {
+              status: 'error',
+              errorMessage: uploadRes.error.message,
+            })
+            await abortAndFail(uploadRes.error.message)
+            return
+          }
+
+          const completeRes = await dropApiService.completeUpload({
+            ...session,
+            itemId: authRes.data.itemId,
+          })
+
+          if (!completeRes.ok) {
+            updateItemState(block.id, item.id, {
+              status: 'error',
+              errorMessage: completeRes.error.message,
+            })
+            await abortAndFail(completeRes.error.message)
+            return
+          }
+
+          updateItemState(block.id, item.id, {
+            status: 'uploaded',
+            progressPercent: 100,
+          })
+        }
+      }
+
+      setSubmitProgressText('Generating 6-digit access code...')
+      const finalizeResult = await dropApiService.finalizeDrop(session)
+
+      if (!finalizeResult.ok) {
+        await abortAndFail(finalizeResult.error.message)
         return
       }
 
-      setSubmitBanner({
-        tone: 'error',
-        title: 'Unable to create Drop',
-        message: initResult.error.message,
-      })
-      return
+      setIsSubmitting(false)
+      setSubmitProgressText('')
+      navigate('/success', { state: { createdDrop: finalizeResult.data } })
+    } catch {
+      await abortAndFail('Something went wrong while creating your Drop. Please retry.')
     }
-
-    const finalizeResult = await dropApiService.finalizeDrop(
-      initResult.data.dropId,
-      blocks,
-    )
-    if (!finalizeResult.ok) {
-      setSubmitBanner({
-        tone: 'error',
-        title: 'Drop creation failed',
-        message: finalizeResult.error.message,
-      })
-      return
-    }
-
-    navigate('/success', { state: { createdDrop: finalizeResult.data } })
   }
 
   return (
@@ -481,26 +575,18 @@ export function CreateDropPage() {
               </div>
             )}
 
-            {/* Honest API Response / Backend Pending Banner */}
-            {submitBanner && (
+            {/* API / Upload Error Banner */}
+            {submitError && (
               <div
-                role={submitBanner.tone === 'error' ? 'alert' : 'status'}
-                className={`rounded-2xl border px-5 py-4 text-sm ${
-                  submitBanner.tone === 'error'
-                    ? 'border-rose-200 bg-rose-50 text-rose-900'
-                    : 'border-indigo-200 bg-indigo-50/90 text-indigo-950'
-                }`}
+                role="alert"
+                className="rounded-2xl border border-rose-200 bg-rose-50 px-5 py-4 text-sm text-rose-900"
               >
                 <div className="flex items-start gap-3">
-                  {submitBanner.tone === 'error' ? (
-                    <AlertCircle className="mt-0.5 h-5 w-5 shrink-0 text-rose-600" />
-                  ) : (
-                    <CheckCircle2 className="mt-0.5 h-5 w-5 shrink-0 text-indigo-600" />
-                  )}
+                  <AlertCircle className="mt-0.5 h-5 w-5 shrink-0 text-rose-600" />
                   <div className="space-y-1">
-                    <p className="font-semibold">{submitBanner.title}</p>
-                    <p className="text-xs leading-relaxed opacity-90 sm:text-sm">
-                      {submitBanner.message}
+                    <p className="font-semibold">Unable to create Drop</p>
+                    <p className="text-xs leading-relaxed sm:text-sm">
+                      {submitError}
                     </p>
                   </div>
                 </div>
@@ -528,7 +614,7 @@ export function CreateDropPage() {
                 {isSubmitting ? (
                   <>
                     <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                    <span>Validating...</span>
+                    <span>{submitProgressText || 'Saving Drop...'}</span>
                   </>
                 ) : (
                   <>
@@ -540,36 +626,6 @@ export function CreateDropPage() {
             </div>
           </div>
         )}
-
-        {/* Clearly separated UI Preview Links (Dev/Phase 2 Only) */}
-        <aside className="mt-8 rounded-2xl border border-slate-200/80 bg-white/75 p-4 text-xs text-slate-600">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <p className="flex items-center gap-2">
-              <Info className="h-4 w-4 shrink-0 text-indigo-600" aria-hidden="true" />
-              <span>
-                <strong className="text-slate-800">Phase 2 UI Previews:</strong>{' '}
-                Inspect designed states using isolated sample data (no real Drop
-                is created).
-              </span>
-            </p>
-            <div className="flex flex-wrap items-center gap-2">
-              <Link
-                to="/success?preview=demo"
-                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-semibold text-slate-700 transition-colors hover:border-indigo-200 hover:text-indigo-700"
-              >
-                <Eye className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>Success Page Preview</span>
-              </Link>
-              <Link
-                to="/drop/482915?preview=demo"
-                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-semibold text-slate-700 transition-colors hover:border-indigo-200 hover:text-indigo-700"
-              >
-                <Eye className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>Receiver Preview</span>
-              </Link>
-            </div>
-          </div>
-        </aside>
       </div>
     </PageLayout>
   )

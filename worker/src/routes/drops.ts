@@ -1,0 +1,1210 @@
+import { deleteDropAndStorageObjects } from '../lib/cleanup'
+import { logEvent } from '../lib/logger'
+import { checkRateLimit, getClientKey } from '../lib/rateLimit'
+import { errorJsonResponse, jsonResponse } from '../lib/response'
+import {
+  buildRandomObjectKey,
+  createUploadSessionToken,
+  generateSecure6DigitCode,
+  hashAccessCode,
+  isBlockedVideoFile,
+  isSafePreviewMimeType,
+  isValid6DigitCode,
+  sanitizeContentType,
+  sanitizeFilename,
+  verifyUploadSessionToken,
+} from '../lib/security'
+import {
+  createSignedDownloadUrl,
+  createSignedUploadUrl,
+  deleteObjects,
+  downloadObjectText,
+  headObject,
+  isSupabaseStorageConfigured,
+  uploadObjectDirect,
+} from '../lib/supabaseStorage'
+import type {
+  ContentItemRow,
+  DropRow,
+  UploadSessionRow,
+  WorkerEnv,
+} from '../types'
+
+const UPLOAD_SESSION_TTL_MS = 2 * 60 * 60 * 1000 // 2 hours
+const IMAGE_PREVIEW_SIGNED_TTL_SECONDS = 300 // 5 minutes
+const DOWNLOAD_SIGNED_TTL_SECONDS = 120 // 2 minutes
+const MAX_CODE_COLLISION_RETRIES = 10
+
+function getLimits(env: WorkerEnv) {
+  return {
+    maxFileSizeBytes: Number(env.MAX_FILE_SIZE_BYTES ?? '52428800'), // 50 MB
+    maxDropSizeBytes: Number(env.MAX_DROP_SIZE_BYTES ?? '209715200'), // 200 MB
+    globalStorageQuotaBytes: Number(
+      env.GLOBAL_STORAGE_QUOTA_BYTES ?? '943718400',
+    ), // 900 MB
+    expirationDays: Number(env.DROP_EXPIRATION_DAYS ?? '7'),
+  }
+}
+
+async function parseJsonBody<T>(request: Request): Promise<T | null> {
+  try {
+    return (await request.json()) as T
+  } catch {
+    return null
+  }
+}
+
+function requireBackendSecrets(
+  env: WorkerEnv,
+  allowedOrigin: string | null,
+): Response | null {
+  if (!env.ACCESS_CODE_HMAC_SECRET) {
+    return errorJsonResponse(
+      'SERVICE_UNAVAILABLE',
+      'Service security configuration is incomplete. Try again later.',
+      503,
+      allowedOrigin,
+    )
+  }
+  if (!isSupabaseStorageConfigured(env)) {
+    return errorJsonResponse(
+      'STORAGE_UNAVAILABLE',
+      'File storage service is not configured yet. Try again later.',
+      503,
+      allowedOrigin,
+    )
+  }
+  return null
+}
+
+async function verifyActiveUploadSession(
+  env: WorkerEnv,
+  dropId: string,
+  uploadSessionId: string,
+  sessionToken: string,
+): Promise<
+  | { ok: true; drop: DropRow; session: UploadSessionRow }
+  | { ok: false; status: number; code: string; message: string }
+> {
+  if (!dropId || !uploadSessionId || !sessionToken) {
+    return {
+      ok: false,
+      status: 401,
+      code: 'UNAUTHORIZED',
+      message: 'Missing upload session authorization.',
+    }
+  }
+
+  const secret = env.ACCESS_CODE_HMAC_SECRET ?? ''
+  const validToken = await verifyUploadSessionToken(
+    dropId,
+    uploadSessionId,
+    sessionToken,
+    secret,
+  )
+  if (!validToken) {
+    return {
+      ok: false,
+      status: 403,
+      code: 'FORBIDDEN',
+      message: 'Invalid upload session authorization.',
+    }
+  }
+
+  const session = await env.DB.prepare(
+    'SELECT id, drop_id, status, created_at, expires_at FROM upload_sessions WHERE id = ? AND drop_id = ?',
+  )
+    .bind(uploadSessionId, dropId)
+    .first<UploadSessionRow>()
+
+  if (!session) {
+    return {
+      ok: false,
+      status: 404,
+      code: 'SESSION_NOT_FOUND',
+      message: 'Upload session not found.',
+    }
+  }
+
+  if (
+    session.status === 'completed' ||
+    session.status === 'failed' ||
+    Date.now() >= Date.parse(session.expires_at)
+  ) {
+    return {
+      ok: false,
+      status: 410,
+      code: 'SESSION_EXPIRED',
+      message: 'Upload session is no longer active. Please start a new Drop.',
+    }
+  }
+
+  const drop = await env.DB.prepare(
+    'SELECT id, access_code_hash, status, total_size_bytes, item_count, created_at, expires_at FROM drops WHERE id = ?',
+  )
+    .bind(dropId)
+    .first<DropRow>()
+
+  if (!drop || drop.status !== 'pending') {
+    return {
+      ok: false,
+      status: 409,
+      code: 'DROP_NOT_PENDING',
+      message: 'This Drop can no longer be modified.',
+    }
+  }
+
+  return { ok: true, drop, session }
+}
+
+/**
+ * POST /api/drops/init
+ */
+export async function handleInitDrop(
+  request: Request,
+  env: WorkerEnv,
+  allowedOrigin: string | null,
+): Promise<Response> {
+  const missingSecret = requireBackendSecrets(env, allowedOrigin)
+  if (missingSecret) return missingSecret
+
+  const rate = checkRateLimit(getClientKey(request, 'init'), 30, 60_000)
+  if (!rate.allowed) {
+    return errorJsonResponse(
+      'RATE_LIMITED',
+      'Too many Drop creation attempts. Please wait a moment and try again.',
+      429,
+      allowedOrigin,
+    )
+  }
+
+  const limits = getLimits(env)
+  const usageRow = await env.DB.prepare(
+    "SELECT COALESCE(SUM(total_size_bytes), 0) AS total FROM drops WHERE status IN ('active', 'pending')",
+  ).first<{ total: number }>()
+
+  if ((usageRow?.total ?? 0) >= limits.globalStorageQuotaBytes) {
+    return errorJsonResponse(
+      'STORAGE_QUOTA_REACHED',
+      'Temporary storage capacity is currently full. Please try again later.',
+      503,
+      allowedOrigin,
+    )
+  }
+
+  const dropId = crypto.randomUUID()
+  const uploadSessionId = crypto.randomUUID()
+  const now = new Date()
+  const createdAt = now.toISOString()
+  const sessionExpiresAt = new Date(
+    now.getTime() + UPLOAD_SESSION_TTL_MS,
+  ).toISOString()
+  const placeholderDropExpiresAt = new Date(
+    now.getTime() + limits.expirationDays * 24 * 60 * 60 * 1000,
+  ).toISOString()
+  const pendingHash = `pending:${dropId}`
+
+  await env.DB.batch([
+    env.DB.prepare(
+      'INSERT INTO drops (id, access_code_hash, status, total_size_bytes, item_count, created_at, expires_at) VALUES (?, ?, ?, 0, 0, ?, ?)',
+    ).bind(dropId, pendingHash, 'pending', createdAt, placeholderDropExpiresAt),
+    env.DB.prepare(
+      'INSERT INTO upload_sessions (id, drop_id, status, created_at, expires_at) VALUES (?, ?, ?, ?, ?)',
+    ).bind(uploadSessionId, dropId, 'pending', createdAt, sessionExpiresAt),
+  ])
+
+  const sessionToken = await createUploadSessionToken(
+    dropId,
+    uploadSessionId,
+    env.ACCESS_CODE_HMAC_SECRET!,
+  )
+
+  logEvent('info', 'drop.initialized', { dropId })
+
+  return jsonResponse(
+    {
+      dropId,
+      uploadSessionId,
+      sessionToken,
+      expiresAt: sessionExpiresAt,
+      limits: {
+        maxFileSizeBytes: limits.maxFileSizeBytes,
+        maxDropSizeBytes: limits.maxDropSizeBytes,
+      },
+    },
+    201,
+    allowedOrigin,
+  )
+}
+
+interface CreateUploadBody {
+  dropId?: string
+  uploadSessionId?: string
+  sessionToken?: string
+  contentType?: 'text' | 'image' | 'file'
+  blockOrder?: number
+  itemOrder?: number
+  title?: string
+  textContent?: string
+  filename?: string
+  mimeType?: string
+  sizeBytes?: number
+}
+
+/**
+ * POST /api/uploads/create
+ * - For text blocks: validates & uploads UTF-8 content directly to private Supabase Storage.
+ * - For image/file items: validates limits & returns a short-lived signed Supabase upload URL.
+ */
+export async function handleCreateUpload(
+  request: Request,
+  env: WorkerEnv,
+  allowedOrigin: string | null,
+): Promise<Response> {
+  const missingSecret = requireBackendSecrets(env, allowedOrigin)
+  if (missingSecret) return missingSecret
+
+  const body = await parseJsonBody<CreateUploadBody>(request)
+  if (!body) {
+    return errorJsonResponse(
+      'VALIDATION_ERROR',
+      'Invalid JSON request body.',
+      400,
+      allowedOrigin,
+    )
+  }
+
+  const sessionCheck = await verifyActiveUploadSession(
+    env,
+    body.dropId ?? '',
+    body.uploadSessionId ?? '',
+    body.sessionToken ?? '',
+  )
+  if (!sessionCheck.ok) {
+    return errorJsonResponse(
+      sessionCheck.code,
+      sessionCheck.message,
+      sessionCheck.status,
+      allowedOrigin,
+    )
+  }
+
+  const contentType = body.contentType
+  if (contentType !== 'text' && contentType !== 'image' && contentType !== 'file') {
+    return errorJsonResponse(
+      'VALIDATION_ERROR',
+      'contentType must be text, image, or file.',
+      400,
+      allowedOrigin,
+    )
+  }
+
+  const blockOrder = Number(body.blockOrder)
+  const itemOrder = Number(body.itemOrder)
+  if (
+    !Number.isInteger(blockOrder) ||
+    blockOrder < 0 ||
+    !Number.isInteger(itemOrder) ||
+    itemOrder < 0
+  ) {
+    return errorJsonResponse(
+      'VALIDATION_ERROR',
+      'blockOrder and itemOrder must be non-negative integers.',
+      400,
+      allowedOrigin,
+    )
+  }
+
+  const limits = getLimits(env)
+  const currentTotalRow = await env.DB.prepare(
+    "SELECT COALESCE(SUM(size_bytes), 0) AS total FROM content_items WHERE drop_id = ? AND upload_status != 'failed'",
+  )
+    .bind(sessionCheck.drop.id)
+    .first<{ total: number }>()
+  const currentDropTotal = currentTotalRow?.total ?? 0
+
+  const itemId = crypto.randomUUID()
+  const objectKey = buildRandomObjectKey(sessionCheck.drop.id)
+  const createdAt = new Date().toISOString()
+
+  if (contentType === 'text') {
+    const rawText = typeof body.textContent === 'string' ? body.textContent : ''
+    if (rawText.trim().length === 0) {
+      return errorJsonResponse(
+        'VALIDATION_ERROR',
+        'Text content cannot be empty.',
+        400,
+        allowedOrigin,
+      )
+    }
+
+    const encodedBytes = new TextEncoder().encode(rawText)
+    const sizeBytes = encodedBytes.byteLength
+    if (sizeBytes > limits.maxFileSizeBytes) {
+      return errorJsonResponse(
+        'FILE_TOO_LARGE',
+        'Text block exceeds the maximum allowed size.',
+        413,
+        allowedOrigin,
+      )
+    }
+    if (currentDropTotal + sizeBytes > limits.maxDropSizeBytes) {
+      return errorJsonResponse(
+        'DROP_TOO_LARGE',
+        'Adding this text block exceeds the maximum total Drop size limit.',
+        413,
+        allowedOrigin,
+      )
+    }
+
+    const safeTitle =
+      typeof body.title === 'string' && body.title.trim().length > 0
+        ? body.title.trim().slice(0, 120)
+        : null
+    const originalFilename = sanitizeFilename(
+      body.filename ?? (safeTitle ? `${safeTitle}.txt` : `text-${blockOrder + 1}.txt`),
+      'text.txt',
+    )
+
+    try {
+      await uploadObjectDirect(
+        env,
+        objectKey,
+        encodedBytes,
+        'text/plain; charset=utf-8',
+      )
+    } catch (error) {
+      logEvent('error', 'upload.text_storage_failed', {
+        dropId: sessionCheck.drop.id,
+        message: error instanceof Error ? error.message : 'unknown_error',
+      })
+      return errorJsonResponse(
+        'STORAGE_ERROR',
+        'Unable to store text content right now. Please try again.',
+        502,
+        allowedOrigin,
+      )
+    }
+
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO content_items
+          (id, drop_id, content_type, block_order, item_order, title, object_key, original_filename, stored_filename, mime_type, size_bytes, upload_status, created_at)
+         VALUES (?, ?, 'text', ?, ?, ?, ?, ?, ?, 'text/plain; charset=utf-8', ?, 'uploaded', ?)`,
+      ).bind(
+        itemId,
+        sessionCheck.drop.id,
+        blockOrder,
+        itemOrder,
+        safeTitle,
+        objectKey,
+        originalFilename,
+        itemId,
+        sizeBytes,
+        createdAt,
+      ),
+      env.DB.prepare(
+        "UPDATE upload_sessions SET status = 'uploading' WHERE id = ? AND status = 'pending'",
+      ).bind(sessionCheck.session.id),
+    ])
+
+    return jsonResponse(
+      {
+        itemId,
+        uploaded: true,
+        sizeBytes,
+        expiresAt: sessionCheck.session.expires_at,
+      },
+      201,
+      allowedOrigin,
+    )
+  }
+
+  // Image or general file upload authorization
+  const originalFilename = sanitizeFilename(body.filename ?? 'file', 'file')
+  const rawMimeType = typeof body.mimeType === 'string' ? body.mimeType : ''
+  const sizeBytes = Number(body.sizeBytes)
+
+  if (!Number.isFinite(sizeBytes) || sizeBytes <= 0) {
+    return errorJsonResponse(
+      'VALIDATION_ERROR',
+      'File size must be a positive number of bytes.',
+      400,
+      allowedOrigin,
+    )
+  }
+
+  if (isBlockedVideoFile(originalFilename, rawMimeType)) {
+    return errorJsonResponse(
+      'UNSUPPORTED_FILE_TYPE',
+      'Video uploads are not supported by PasteKoRo.',
+      400,
+      allowedOrigin,
+    )
+  }
+
+  if (sizeBytes > limits.maxFileSizeBytes) {
+    return errorJsonResponse(
+      'FILE_TOO_LARGE',
+      `Individual file exceeds the ${Math.floor(limits.maxFileSizeBytes / (1024 * 1024))} MB limit.`,
+      413,
+      allowedOrigin,
+    )
+  }
+
+  if (currentDropTotal + sizeBytes > limits.maxDropSizeBytes) {
+    return errorJsonResponse(
+      'DROP_TOO_LARGE',
+      `Combined Drop size exceeds the ${Math.floor(limits.maxDropSizeBytes / (1024 * 1024))} MB limit.`,
+      413,
+      allowedOrigin,
+    )
+  }
+
+  const safeMimeType = sanitizeContentType(rawMimeType, contentType)
+
+  let signedUpload: { uploadUrl: string; token: string; path: string }
+  try {
+    signedUpload = await createSignedUploadUrl(env, objectKey)
+  } catch (error) {
+    logEvent('error', 'upload.sign_url_failed', {
+      dropId: sessionCheck.drop.id,
+      message: error instanceof Error ? error.message : 'unknown_error',
+    })
+    return errorJsonResponse(
+      'STORAGE_ERROR',
+      'Unable to prepare file upload right now. Please try again.',
+      502,
+      allowedOrigin,
+    )
+  }
+
+  await env.DB.batch([
+    env.DB.prepare(
+      `INSERT INTO content_items
+        (id, drop_id, content_type, block_order, item_order, title, object_key, original_filename, stored_filename, mime_type, size_bytes, upload_status, created_at)
+       VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, 'pending', ?)`,
+    ).bind(
+      itemId,
+      sessionCheck.drop.id,
+      contentType,
+      blockOrder,
+      itemOrder,
+      objectKey,
+      originalFilename,
+      itemId,
+      safeMimeType,
+      sizeBytes,
+      createdAt,
+    ),
+    env.DB.prepare(
+      "UPDATE upload_sessions SET status = 'uploading' WHERE id = ? AND status = 'pending'",
+    ).bind(sessionCheck.session.id),
+  ])
+
+  return jsonResponse(
+    {
+      itemId,
+      uploadUrl: signedUpload.uploadUrl,
+      contentType: safeMimeType,
+      expiresAt: sessionCheck.session.expires_at,
+    },
+    201,
+    allowedOrigin,
+  )
+}
+
+interface CompleteUploadBody {
+  dropId?: string
+  uploadSessionId?: string
+  sessionToken?: string
+  itemId?: string
+}
+
+/**
+ * POST /api/uploads/complete
+ * Verifies the uploaded object exists in private Supabase Storage and checks its real byte size.
+ */
+export async function handleCompleteUpload(
+  request: Request,
+  env: WorkerEnv,
+  allowedOrigin: string | null,
+): Promise<Response> {
+  const missingSecret = requireBackendSecrets(env, allowedOrigin)
+  if (missingSecret) return missingSecret
+
+  const body = await parseJsonBody<CompleteUploadBody>(request)
+  if (!body || !body.itemId) {
+    return errorJsonResponse(
+      'VALIDATION_ERROR',
+      'dropId, uploadSessionId, sessionToken, and itemId are required.',
+      400,
+      allowedOrigin,
+    )
+  }
+
+  const sessionCheck = await verifyActiveUploadSession(
+    env,
+    body.dropId ?? '',
+    body.uploadSessionId ?? '',
+    body.sessionToken ?? '',
+  )
+  if (!sessionCheck.ok) {
+    return errorJsonResponse(
+      sessionCheck.code,
+      sessionCheck.message,
+      sessionCheck.status,
+      allowedOrigin,
+    )
+  }
+
+  const item = await env.DB.prepare(
+    'SELECT * FROM content_items WHERE id = ? AND drop_id = ?',
+  )
+    .bind(body.itemId, sessionCheck.drop.id)
+    .first<ContentItemRow>()
+
+  if (!item) {
+    return errorJsonResponse(
+      'NOT_FOUND',
+      'Content item not found for this Drop.',
+      404,
+      allowedOrigin,
+    )
+  }
+
+  let objectHead: { exists: boolean; sizeBytes: number; contentType: string }
+  try {
+    objectHead = await headObject(env, item.object_key)
+  } catch (error) {
+    logEvent('error', 'upload.head_failed', {
+      dropId: sessionCheck.drop.id,
+      itemId: item.id,
+      message: error instanceof Error ? error.message : 'unknown_error',
+    })
+    return errorJsonResponse(
+      'STORAGE_ERROR',
+      'Unable to verify uploaded file right now. Please retry.',
+      502,
+      allowedOrigin,
+    )
+  }
+
+  if (!objectHead.exists) {
+    await env.DB.prepare(
+      "UPDATE content_items SET upload_status = 'failed' WHERE id = ?",
+    )
+      .bind(item.id)
+      .run()
+    return errorJsonResponse(
+      'UPLOAD_NOT_FOUND',
+      'Uploaded file was not found in storage. Please retry the upload.',
+      400,
+      allowedOrigin,
+    )
+  }
+
+  const limits = getLimits(env)
+  const verifiedSize =
+    objectHead.sizeBytes > 0 ? objectHead.sizeBytes : item.size_bytes
+
+  if (verifiedSize > limits.maxFileSizeBytes) {
+    await deleteObjects(env, [item.object_key])
+    await env.DB.prepare(
+      "UPDATE content_items SET upload_status = 'failed' WHERE id = ?",
+    )
+      .bind(item.id)
+      .run()
+    return errorJsonResponse(
+      'FILE_TOO_LARGE',
+      `Uploaded file exceeds the ${Math.floor(limits.maxFileSizeBytes / (1024 * 1024))} MB limit and was rejected.`,
+      413,
+      allowedOrigin,
+    )
+  }
+
+  const otherUploadedRow = await env.DB.prepare(
+    "SELECT COALESCE(SUM(size_bytes), 0) AS total FROM content_items WHERE drop_id = ? AND id != ? AND upload_status = 'uploaded'",
+  )
+    .bind(sessionCheck.drop.id, item.id)
+    .first<{ total: number }>()
+
+  if ((otherUploadedRow?.total ?? 0) + verifiedSize > limits.maxDropSizeBytes) {
+    await deleteObjects(env, [item.object_key])
+    await env.DB.prepare(
+      "UPDATE content_items SET upload_status = 'failed' WHERE id = ?",
+    )
+      .bind(item.id)
+      .run()
+    return errorJsonResponse(
+      'DROP_TOO_LARGE',
+      `Total Drop size exceeds the ${Math.floor(limits.maxDropSizeBytes / (1024 * 1024))} MB limit.`,
+      413,
+      allowedOrigin,
+    )
+  }
+
+  await env.DB.prepare(
+    "UPDATE content_items SET upload_status = 'uploaded', size_bytes = ? WHERE id = ?",
+  )
+    .bind(verifiedSize, item.id)
+    .run()
+
+  return jsonResponse(
+    {
+      verified: true,
+      itemId: item.id,
+      sizeBytes: verifiedSize,
+    },
+    200,
+    allowedOrigin,
+  )
+}
+
+interface FinalizeDropBody {
+  dropId?: string
+  uploadSessionId?: string
+  sessionToken?: string
+}
+
+/**
+ * POST /api/drops/finalize
+ * Verifies all items uploaded cleanly, generates collision-free 6-digit access code,
+ * stores HMAC hash in D1, sets exact 7-day UTC expiry, and activates the Drop.
+ */
+export async function handleFinalizeDrop(
+  request: Request,
+  env: WorkerEnv,
+  allowedOrigin: string | null,
+): Promise<Response> {
+  const missingSecret = requireBackendSecrets(env, allowedOrigin)
+  if (missingSecret) return missingSecret
+
+  const body = await parseJsonBody<FinalizeDropBody>(request)
+  if (!body) {
+    return errorJsonResponse(
+      'VALIDATION_ERROR',
+      'Invalid JSON request body.',
+      400,
+      allowedOrigin,
+    )
+  }
+
+  const sessionCheck = await verifyActiveUploadSession(
+    env,
+    body.dropId ?? '',
+    body.uploadSessionId ?? '',
+    body.sessionToken ?? '',
+  )
+  if (!sessionCheck.ok) {
+    return errorJsonResponse(
+      sessionCheck.code,
+      sessionCheck.message,
+      sessionCheck.status,
+      allowedOrigin,
+    )
+  }
+
+  const itemsResult = await env.DB.prepare(
+    'SELECT * FROM content_items WHERE drop_id = ? ORDER BY block_order ASC, item_order ASC',
+  )
+    .bind(sessionCheck.drop.id)
+    .all<ContentItemRow>()
+  const items = itemsResult.results ?? []
+
+  const uploadedItems = items.filter((i) => i.upload_status === 'uploaded')
+  const incompleteItems = items.filter((i) => i.upload_status !== 'uploaded')
+
+  if (incompleteItems.length > 0) {
+    return errorJsonResponse(
+      'INCOMPLETE_UPLOADS',
+      'Some items have not finished uploading. Retry or remove failed items before finalizing.',
+      400,
+      allowedOrigin,
+    )
+  }
+
+  if (uploadedItems.length === 0) {
+    return errorJsonResponse(
+      'VALIDATION_ERROR',
+      'At least one valid content item is required to create a Drop.',
+      400,
+      allowedOrigin,
+    )
+  }
+
+  const limits = getLimits(env)
+  const totalSizeBytes = uploadedItems.reduce(
+    (sum, item) => sum + item.size_bytes,
+    0,
+  )
+  if (totalSizeBytes > limits.maxDropSizeBytes) {
+    return errorJsonResponse(
+      'DROP_TOO_LARGE',
+      `Total Drop size exceeds the ${Math.floor(limits.maxDropSizeBytes / (1024 * 1024))} MB limit.`,
+      413,
+      allowedOrigin,
+    )
+  }
+
+  const now = new Date()
+  const createdAt = now.toISOString()
+  const expiresAt = new Date(
+    now.getTime() + limits.expirationDays * 24 * 60 * 60 * 1000,
+  ).toISOString()
+
+  let generatedCode: string | null = null
+
+  for (let attempt = 0; attempt < MAX_CODE_COLLISION_RETRIES; attempt += 1) {
+    const candidate = generateSecure6DigitCode()
+    const codeHash = await hashAccessCode(
+      candidate,
+      env.ACCESS_CODE_HMAC_SECRET!,
+    )
+
+    try {
+      await env.DB.batch([
+        env.DB.prepare(
+          `UPDATE drops
+             SET access_code_hash = ?,
+                 status = 'active',
+                 total_size_bytes = ?,
+                 item_count = ?,
+                 created_at = ?,
+                 expires_at = ?
+           WHERE id = ? AND status = 'pending'`,
+        ).bind(
+          codeHash,
+          totalSizeBytes,
+          uploadedItems.length,
+          createdAt,
+          expiresAt,
+          sessionCheck.drop.id,
+        ),
+        env.DB.prepare(
+          "UPDATE upload_sessions SET status = 'completed' WHERE id = ?",
+        ).bind(sessionCheck.session.id),
+      ])
+      generatedCode = candidate
+      break
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : ''
+      if (msg.includes('UNIQUE') || msg.includes('constraint')) {
+        continue
+      }
+      throw error
+    }
+  }
+
+  if (!generatedCode) {
+    return errorJsonResponse(
+      'CODE_GENERATION_FAILED',
+      'Unable to allocate a unique access code right now. Please try again.',
+      503,
+      allowedOrigin,
+    )
+  }
+
+  logEvent('info', 'drop.finalized', {
+    dropId: sessionCheck.drop.id,
+    itemCount: uploadedItems.length,
+    totalSizeBytes,
+  })
+
+  return jsonResponse(
+    {
+      dropId: sessionCheck.drop.id,
+      accessCode: generatedCode,
+      itemCount: uploadedItems.length,
+      totalSizeBytes,
+      createdAt,
+      expiresAt,
+    },
+    200,
+    allowedOrigin,
+  )
+}
+
+/**
+ * POST /api/drops/abort
+ * Cleans up a PENDING (never finalized) Drop if an upload fails or user aborts,
+ * preventing orphaned files in Supabase Storage. Finalized Drops cannot be deleted.
+ */
+export async function handleAbortPendingDrop(
+  request: Request,
+  env: WorkerEnv,
+  allowedOrigin: string | null,
+): Promise<Response> {
+  const missingSecret = requireBackendSecrets(env, allowedOrigin)
+  if (missingSecret) return missingSecret
+
+  const body = await parseJsonBody<FinalizeDropBody>(request)
+  if (!body) {
+    return errorJsonResponse(
+      'VALIDATION_ERROR',
+      'Invalid JSON request body.',
+      400,
+      allowedOrigin,
+    )
+  }
+
+  const sessionCheck = await verifyActiveUploadSession(
+    env,
+    body.dropId ?? '',
+    body.uploadSessionId ?? '',
+    body.sessionToken ?? '',
+  )
+  if (!sessionCheck.ok) {
+    return errorJsonResponse(
+      sessionCheck.code,
+      sessionCheck.message,
+      sessionCheck.status,
+      allowedOrigin,
+    )
+  }
+
+  const result = await deleteDropAndStorageObjects(env, sessionCheck.drop.id)
+  return jsonResponse(
+    {
+      aborted: true,
+      deletedObjects: result.deletedObjects,
+      dbDeleted: result.dbDeleted,
+    },
+    200,
+    allowedOrigin,
+  )
+}
+
+/**
+ * GET /api/drops/:code
+ * Verifies 6-digit access code via keyed HMAC, enforces exact server-side UTC expiration,
+ * and returns ordered metadata + text content + short-lived signed image preview URLs.
+ */
+export async function handleGetDropByCode(
+  request: Request,
+  code: string,
+  env: WorkerEnv,
+  allowedOrigin: string | null,
+): Promise<Response> {
+  const missingSecret = requireBackendSecrets(env, allowedOrigin)
+  if (missingSecret) return missingSecret
+
+  const rate = checkRateLimit(getClientKey(request, 'lookup'), 25, 60_000)
+  if (!rate.allowed) {
+    return errorJsonResponse(
+      'RATE_LIMITED',
+      'Too many lookup attempts. Please wait a moment and try again.',
+      429,
+      allowedOrigin,
+    )
+  }
+
+  if (!isValid6DigitCode(code)) {
+    return errorJsonResponse('NOT_FOUND', 'Drop not found', 404, allowedOrigin)
+  }
+
+  const codeHash = await hashAccessCode(code, env.ACCESS_CODE_HMAC_SECRET!)
+
+  const drop = await env.DB.prepare(
+    'SELECT id, access_code_hash, status, total_size_bytes, item_count, created_at, expires_at FROM drops WHERE access_code_hash = ? ORDER BY created_at DESC LIMIT 1',
+  )
+    .bind(codeHash)
+    .first<DropRow>()
+
+  if (!drop || drop.status === 'pending') {
+    return errorJsonResponse('NOT_FOUND', 'Drop not found', 404, allowedOrigin)
+  }
+
+  if (
+    drop.status === 'expired' ||
+    drop.status === 'deleting' ||
+    Date.now() >= Date.parse(drop.expires_at)
+  ) {
+    if (drop.status === 'active') {
+      await env.DB.prepare("UPDATE drops SET status = 'expired' WHERE id = ?")
+        .bind(drop.id)
+        .run()
+    }
+    return errorJsonResponse(
+      'EXPIRED',
+      'This Drop has expired',
+      410,
+      allowedOrigin,
+    )
+  }
+
+  const itemsResult = await env.DB.prepare(
+    "SELECT * FROM content_items WHERE drop_id = ? AND upload_status = 'uploaded' ORDER BY block_order ASC, item_order ASC",
+  )
+    .bind(drop.id)
+    .all<ContentItemRow>()
+  const rows = itemsResult.results ?? []
+
+  if (rows.length === 0) {
+    return errorJsonResponse(
+      'MISSING_FILE',
+      'This content is no longer available',
+      404,
+      allowedOrigin,
+    )
+  }
+
+  const items = await Promise.all(
+    rows.map(async (row) => {
+      let textContent: string | undefined
+      let previewUrl: string | undefined
+
+      if (row.content_type === 'text') {
+        const fetched = await downloadObjectText(env, row.object_key)
+        textContent = fetched ?? ''
+      } else if (row.content_type === 'image') {
+        try {
+          previewUrl = await createSignedDownloadUrl(
+            env,
+            row.object_key,
+            IMAGE_PREVIEW_SIGNED_TTL_SECONDS,
+          )
+        } catch {
+          previewUrl = undefined
+        }
+      }
+
+      return {
+        id: row.id,
+        dropId: row.drop_id,
+        contentType: row.content_type,
+        blockOrder: row.block_order,
+        itemOrder: row.item_order,
+        ...(row.title ? { title: row.title } : {}),
+        ...(textContent !== undefined ? { textContent } : {}),
+        originalFilename: row.original_filename,
+        mimeType: row.mime_type,
+        sizeBytes: row.size_bytes,
+        ...(previewUrl ? { previewUrl } : {}),
+        createdAt: row.created_at,
+      }
+    }),
+  )
+
+  return jsonResponse(
+    {
+      accessCode: code,
+      drop: {
+        id: drop.id,
+        status: drop.status,
+        totalSizeBytes: drop.total_size_bytes,
+        itemCount: drop.item_count,
+        createdAt: drop.created_at,
+        expiresAt: drop.expires_at,
+      },
+      items,
+    },
+    200,
+    allowedOrigin,
+  )
+}
+
+interface DownloadItemBody {
+  accessCode?: string
+  mode?: 'download' | 'preview'
+}
+
+/**
+ * POST /api/download/:itemId
+ * Requires valid accessCode belonging to the item's parent active Drop, preventing
+ * cross-drop unauthorized access even if an itemId is guessed.
+ */
+export async function handleDownloadItem(
+  request: Request,
+  itemId: string,
+  env: WorkerEnv,
+  allowedOrigin: string | null,
+): Promise<Response> {
+  const missingSecret = requireBackendSecrets(env, allowedOrigin)
+  if (missingSecret) return missingSecret
+
+  const rate = checkRateLimit(getClientKey(request, 'download'), 60, 60_000)
+  if (!rate.allowed) {
+    return errorJsonResponse(
+      'RATE_LIMITED',
+      'Too many download requests. Please wait a moment and try again.',
+      429,
+      allowedOrigin,
+    )
+  }
+
+  const body = await parseJsonBody<DownloadItemBody>(request)
+  const accessCode = body?.accessCode ?? ''
+  if (!isValid6DigitCode(accessCode)) {
+    return errorJsonResponse(
+      'UNAUTHORIZED',
+      'Valid 6-digit access code is required to download this file.',
+      403,
+      allowedOrigin,
+    )
+  }
+
+  const codeHash = await hashAccessCode(
+    accessCode,
+    env.ACCESS_CODE_HMAC_SECRET!,
+  )
+
+  const item = await env.DB.prepare(
+    "SELECT * FROM content_items WHERE id = ? AND upload_status = 'uploaded'",
+  )
+    .bind(itemId)
+    .first<ContentItemRow>()
+
+  if (!item) {
+    return errorJsonResponse(
+      'MISSING_FILE',
+      'This content is no longer available',
+      404,
+      allowedOrigin,
+    )
+  }
+
+  const drop = await env.DB.prepare(
+    'SELECT id, access_code_hash, status, total_size_bytes, item_count, created_at, expires_at FROM drops WHERE id = ?',
+  )
+    .bind(item.drop_id)
+    .first<DropRow>()
+
+  if (!drop || drop.access_code_hash !== codeHash) {
+    return errorJsonResponse(
+      'FORBIDDEN',
+      'Access code does not authorize downloading this file.',
+      403,
+      allowedOrigin,
+    )
+  }
+
+  if (
+    drop.status !== 'active' ||
+    Date.now() >= Date.parse(drop.expires_at)
+  ) {
+    return errorJsonResponse(
+      'EXPIRED',
+      'This Drop has expired',
+      410,
+      allowedOrigin,
+    )
+  }
+
+  const objectCheck = await headObject(env, item.object_key)
+  if (!objectCheck.exists) {
+    return errorJsonResponse(
+      'MISSING_FILE',
+      'This content is no longer available',
+      404,
+      allowedOrigin,
+    )
+  }
+
+  const wantInlinePreview =
+    body?.mode === 'preview' && isSafePreviewMimeType(item.mime_type)
+
+  const downloadUrl = await createSignedDownloadUrl(
+    env,
+    item.object_key,
+    DOWNLOAD_SIGNED_TTL_SECONDS,
+    wantInlinePreview ? undefined : item.original_filename,
+  )
+
+  const expiresAt = new Date(
+    Date.now() + DOWNLOAD_SIGNED_TTL_SECONDS * 1000,
+  ).toISOString()
+
+  return jsonResponse(
+    {
+      itemId: item.id,
+      downloadUrl,
+      filename: item.original_filename,
+      mimeType: item.mime_type,
+      expiresAt,
+    },
+    200,
+    allowedOrigin,
+  )
+}
+
+/**
+ * POST /api/drops/:code/download-all
+ * Returns short-lived signed download URLs for all downloadable files/images in an active Drop.
+ */
+export async function handleDownloadAll(
+  request: Request,
+  code: string,
+  env: WorkerEnv,
+  allowedOrigin: string | null,
+): Promise<Response> {
+  const missingSecret = requireBackendSecrets(env, allowedOrigin)
+  if (missingSecret) return missingSecret
+
+  const rate = checkRateLimit(getClientKey(request, 'download-all'), 20, 60_000)
+  if (!rate.allowed) {
+    return errorJsonResponse(
+      'RATE_LIMITED',
+      'Too many bulk download requests. Please wait a moment and try again.',
+      429,
+      allowedOrigin,
+    )
+  }
+
+  if (!isValid6DigitCode(code)) {
+    return errorJsonResponse('NOT_FOUND', 'Drop not found', 404, allowedOrigin)
+  }
+
+  const codeHash = await hashAccessCode(code, env.ACCESS_CODE_HMAC_SECRET!)
+  const drop = await env.DB.prepare(
+    'SELECT id, access_code_hash, status, total_size_bytes, item_count, created_at, expires_at FROM drops WHERE access_code_hash = ? ORDER BY created_at DESC LIMIT 1',
+  )
+    .bind(codeHash)
+    .first<DropRow>()
+
+  if (!drop || drop.status === 'pending') {
+    return errorJsonResponse('NOT_FOUND', 'Drop not found', 404, allowedOrigin)
+  }
+
+  if (
+    drop.status !== 'active' ||
+    Date.now() >= Date.parse(drop.expires_at)
+  ) {
+    return errorJsonResponse(
+      'EXPIRED',
+      'This Drop has expired',
+      410,
+      allowedOrigin,
+    )
+  }
+
+  const itemsResult = await env.DB.prepare(
+    "SELECT * FROM content_items WHERE drop_id = ? AND upload_status = 'uploaded' AND content_type != 'text' ORDER BY block_order ASC, item_order ASC",
+  )
+    .bind(drop.id)
+    .all<ContentItemRow>()
+  const rows = itemsResult.results ?? []
+
+  const manifestItems = await Promise.all(
+    rows.map(async (row) => ({
+      itemId: row.id,
+      filename: row.original_filename,
+      sizeBytes: row.size_bytes,
+      downloadUrl: await createSignedDownloadUrl(
+        env,
+        row.object_key,
+        DOWNLOAD_SIGNED_TTL_SECONDS,
+        row.original_filename,
+      ),
+    })),
+  )
+
+  return jsonResponse(
+    {
+      dropId: drop.id,
+      items: manifestItems,
+    },
+    200,
+    allowedOrigin,
+  )
+}

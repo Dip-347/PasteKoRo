@@ -4,6 +4,4 @@
 # NEVER commit real secrets to Git.
 
 ACCESS_CODE_HMAC_SECRET=replace-with-local-dev-random-hex-secret
-R2_ACCOUNT_ID=replace-with-cloudflare-account-id
-R2_ACCESS_KEY_ID=replace-with-r2-s3-access-key-id
-R2_SECRET_ACCESS_KEY=replace-with-r2-s3-secret-access-key
+SUPABASE_SERVICE_ROLE_KEY=replace-with-supabase-secret-or-service-role-key

@@ -27,10 +27,10 @@ const SAMPLE_SVG_BOARD = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(
     <rect x="375" y="210" width="210" height="110" rx="18" fill="#6366F1"/>
     <text x="480" y="274" text-anchor="middle" font-family="system-ui, sans-serif" font-size="22" font-weight="600" fill="#FFFFFF">Workers API</text>
     <rect x="638" y="210" width="210" height="110" rx="18" fill="#7C3AED"/>
-    <text x="743" y="274" text-anchor="middle" font-family="system-ui, sans-serif" font-size="22" font-weight="600" fill="#FFFFFF">D1 + R2 Storage</text>
+    <text x="743" y="274" text-anchor="middle" font-family="system-ui, sans-serif" font-size="22" font-weight="600" fill="#FFFFFF">D1 + Supabase</text>
     <line x1="322" y1="265" x2="375" y2="265" stroke="#4F46E5" stroke-width="6"/>
     <line x1="585" y1="265" x2="638" y2="265" stroke="#6366F1" stroke-width="6"/>
-    <text x="112" y="458" font-family="system-ui, sans-serif" font-size="20" fill="#64748B">UI Preview Placeholder Image — Real uploads connect in Phases 3–5</text>
+    <text x="112" y="458" font-family="system-ui, sans-serif" font-size="20" fill="#64748B">UI Preview Placeholder Image — PasteKoRo Sample Preview</text>
   </svg>`,
 )}`
 

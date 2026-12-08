@@ -27,7 +27,7 @@ describe('dropApiService (Phase 2 honesty guarantees)', () => {
       expect(getRes.error.code).toBe('BACKEND_NOT_CONFIGURED')
     }
 
-    const dlRes = await dropApiService.requestItemDownload('item-1')
+    const dlRes = await dropApiService.requestItemDownload('item-1', '482915')
     expect(dlRes.ok).toBe(false)
     if (!dlRes.ok) {
       expect(dlRes.error.code).toBe('BACKEND_NOT_CONFIGURED')

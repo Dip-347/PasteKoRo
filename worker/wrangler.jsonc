@@ -17,21 +17,15 @@
       "migrations_dir": "migrations"
     }
   ],
-  // R2 bucket binding will be enabled immediately after R2 is activated in the Cloudflare Dashboard
-  // and private bucket "pastekoro-storage" is created:
-  // "r2_buckets": [
-  //   {
-  //     "binding": "STORAGE",
-  //     "bucket_name": "pastekoro-storage"
-  //   }
-  // ],
   "vars": {
     "ENVIRONMENT": "production",
     "ALLOWED_ORIGINS": "https://pastekoro.netlify.app",
-    "MAX_FILE_SIZE_BYTES": "104857600",
-    "MAX_DROP_SIZE_BYTES": "524288000",
-    "DROP_EXPIRATION_DAYS": "7",
-    "R2_BUCKET_NAME": "pastekoro-storage"
+    "SUPABASE_URL": "https://dmglhbwurtxmepzdlyvl.supabase.co",
+    "SUPABASE_STORAGE_BUCKET": "pastekoro-storage",
+    "MAX_FILE_SIZE_BYTES": "52428800",
+    "MAX_DROP_SIZE_BYTES": "209715200",
+    "GLOBAL_STORAGE_QUOTA_BYTES": "943718400",
+    "DROP_EXPIRATION_DAYS": "7"
   },
   "env": {
     "dev": {
@@ -46,10 +40,12 @@
       "vars": {
         "ENVIRONMENT": "development",
         "ALLOWED_ORIGINS": "http://localhost:5173,http://127.0.0.1:5173,https://pastekoro.netlify.app",
-        "MAX_FILE_SIZE_BYTES": "104857600",
-        "MAX_DROP_SIZE_BYTES": "524288000",
-        "DROP_EXPIRATION_DAYS": "7",
-        "R2_BUCKET_NAME": "pastekoro-storage"
+        "SUPABASE_URL": "https://dmglhbwurtxmepzdlyvl.supabase.co",
+        "SUPABASE_STORAGE_BUCKET": "pastekoro-storage",
+        "MAX_FILE_SIZE_BYTES": "52428800",
+        "MAX_DROP_SIZE_BYTES": "209715200",
+        "GLOBAL_STORAGE_QUOTA_BYTES": "943718400",
+        "DROP_EXPIRATION_DAYS": "7"
       }
     }
   }

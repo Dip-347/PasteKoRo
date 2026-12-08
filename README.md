@@ -9,7 +9,7 @@ PasteKoRo is an account-free, temporary file and content-sharing web application
 - **Frontend:** React, Vite, TypeScript, Tailwind CSS, Lucide React, React Router
 - **Testing & Quality:** Vitest, ESLint, strict TypeScript
 - **Frontend Hosting:** Netlify (Free Plan)
-- **Backend & Storage (Upcoming Phases):** Cloudflare Workers, Cloudflare D1, Cloudflare R2, Cloudflare Cron Triggers
+- **Backend & Storage:** Cloudflare Workers (`pastekoro-api`), Cloudflare D1 (`pastekoro-db`), Supabase Storage (private `pastekoro-storage` bucket), Cloudflare Cron Triggers (planned)
 
 ## Development
 

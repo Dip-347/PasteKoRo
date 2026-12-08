@@ -1,28 +1,16 @@
 import { errorJsonResponse } from '../lib/response'
 import type { WorkerEnv } from '../types'
+import {
+  handleAbortPendingDrop,
+  handleCompleteUpload,
+  handleCreateUpload,
+  handleDownloadAll,
+  handleDownloadItem,
+  handleFinalizeDrop,
+  handleGetDropByCode,
+  handleInitDrop,
+} from './drops'
 import { handleHealthCheck } from './health'
-
-const PHASE_4_ENDPOINTS = [
-  'POST /api/drops/init',
-  'POST /api/uploads/create',
-  'POST /api/uploads/complete',
-  'POST /api/drops/finalize',
-  'GET /api/drops/:code',
-  'POST /api/download/:itemId',
-  'POST /api/drops/:code/download-all',
-] as const
-
-function isPlannedApiPath(pathname: string): boolean {
-  return (
-    pathname === '/api/drops/init' ||
-    pathname === '/api/uploads/create' ||
-    pathname === '/api/uploads/complete' ||
-    pathname === '/api/drops/finalize' ||
-    /^\/api\/drops\/[^/]+$/.test(pathname) ||
-    /^\/api\/drops\/[^/]+\/download-all$/.test(pathname) ||
-    /^\/api\/download\/[^/]+$/.test(pathname)
-  )
-}
 
 export async function routeRequest(
   request: Request,
@@ -37,11 +25,52 @@ export async function routeRequest(
     return handleHealthCheck(env, allowedOrigin)
   }
 
-  if (isPlannedApiPath(pathname)) {
-    return errorJsonResponse(
-      'NOT_IMPLEMENTED',
-      `Endpoint reserved for PasteKoRo Phase 4–5 backend implementation (${PHASE_4_ENDPOINTS.length} planned API routes).`,
-      501,
+  if (method === 'POST' && pathname === '/api/drops/init') {
+    return handleInitDrop(request, env, allowedOrigin)
+  }
+
+  if (method === 'POST' && pathname === '/api/uploads/create') {
+    return handleCreateUpload(request, env, allowedOrigin)
+  }
+
+  if (method === 'POST' && pathname === '/api/uploads/complete') {
+    return handleCompleteUpload(request, env, allowedOrigin)
+  }
+
+  if (method === 'POST' && pathname === '/api/drops/finalize') {
+    return handleFinalizeDrop(request, env, allowedOrigin)
+  }
+
+  if (method === 'POST' && pathname === '/api/drops/abort') {
+    return handleAbortPendingDrop(request, env, allowedOrigin)
+  }
+
+  const downloadAllMatch = pathname.match(/^\/api\/drops\/([^/]+)\/download-all$/)
+  if (method === 'POST' && downloadAllMatch) {
+    return handleDownloadAll(
+      request,
+      decodeURIComponent(downloadAllMatch[1]),
+      env,
+      allowedOrigin,
+    )
+  }
+
+  const dropMatch = pathname.match(/^\/api\/drops\/([^/]+)$/)
+  if (method === 'GET' && dropMatch) {
+    return handleGetDropByCode(
+      request,
+      decodeURIComponent(dropMatch[1]),
+      env,
+      allowedOrigin,
+    )
+  }
+
+  const itemDownloadMatch = pathname.match(/^\/api\/download\/([^/]+)$/)
+  if (method === 'POST' && itemDownloadMatch) {
+    return handleDownloadItem(
+      request,
+      decodeURIComponent(itemDownloadMatch[1]),
+      env,
       allowedOrigin,
     )
   }

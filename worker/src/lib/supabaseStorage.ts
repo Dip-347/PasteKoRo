@@ -1,0 +1,291 @@
+import type { WorkerEnv } from '../types'
+
+export interface SupabaseBucketInfo {
+  id: string
+  name: string
+  public: boolean
+  file_size_limit?: number | null
+}
+
+export interface SignedUploadResult {
+  uploadUrl: string
+  token: string
+  path: string
+}
+
+export interface StorageObjectHead {
+  exists: boolean
+  sizeBytes: number
+  contentType: string
+}
+
+function getStorageBase(env: WorkerEnv): {
+  baseUrl: string
+  bucket: string
+  serviceKey: string
+} {
+  const baseUrl = (env.SUPABASE_URL ?? '').trim().replace(/\/+$/, '')
+  const bucket = (env.SUPABASE_STORAGE_BUCKET ?? 'pastekoro-storage').trim()
+  const serviceKey = (env.SUPABASE_SERVICE_ROLE_KEY ?? '').trim()
+
+  if (!baseUrl || !serviceKey) {
+    throw new Error('SUPABASE_STORAGE_NOT_CONFIGURED')
+  }
+
+  return { baseUrl, bucket, serviceKey }
+}
+
+function encodeObjectPath(objectKey: string): string {
+  return objectKey
+    .split('/')
+    .map((segment) => encodeURIComponent(segment))
+    .join('/')
+}
+
+function buildAuthHeaders(
+  serviceKey: string,
+  extra: Record<string, string> = {},
+): Headers {
+  const headers = new Headers(extra)
+  headers.set('apikey', serviceKey)
+  headers.set('Authorization', `Bearer ${serviceKey}`)
+  return headers
+}
+
+function normalizeStorageUrl(baseUrl: string, relativeOrAbsolute: string): string {
+  if (/^https?:\/\//i.test(relativeOrAbsolute)) {
+    return relativeOrAbsolute
+  }
+  if (relativeOrAbsolute.startsWith('/storage/v1/')) {
+    return `${baseUrl}${relativeOrAbsolute}`
+  }
+  const suffix = relativeOrAbsolute.startsWith('/')
+    ? relativeOrAbsolute
+    : `/${relativeOrAbsolute}`
+  return `${baseUrl}/storage/v1${suffix}`
+}
+
+export function isSupabaseStorageConfigured(env: WorkerEnv): boolean {
+  return Boolean(
+    env.SUPABASE_URL?.trim() &&
+      env.SUPABASE_STORAGE_BUCKET?.trim() &&
+      env.SUPABASE_SERVICE_ROLE_KEY?.trim(),
+  )
+}
+
+export async function checkBucketHealth(
+  env: WorkerEnv,
+): Promise<
+  | { ok: true; bucket: SupabaseBucketInfo }
+  | { ok: false; status: number; message: string }
+> {
+  const { baseUrl, bucket, serviceKey } = getStorageBase(env)
+  const response = await fetch(
+    `${baseUrl}/storage/v1/bucket/${encodeURIComponent(bucket)}`,
+    {
+      method: 'GET',
+      headers: buildAuthHeaders(serviceKey),
+    },
+  )
+
+  if (!response.ok) {
+    return {
+      ok: false,
+      status: response.status,
+      message: `Supabase Storage bucket check failed (HTTP ${response.status})`,
+    }
+  }
+
+  const info = (await response.json()) as SupabaseBucketInfo
+  return { ok: true, bucket: info }
+}
+
+export async function createSignedUploadUrl(
+  env: WorkerEnv,
+  objectKey: string,
+): Promise<SignedUploadResult> {
+  const { baseUrl, bucket, serviceKey } = getStorageBase(env)
+  const encodedPath = encodeObjectPath(objectKey)
+
+  const response = await fetch(
+    `${baseUrl}/storage/v1/object/upload/sign/${encodeURIComponent(bucket)}/${encodedPath}`,
+    {
+      method: 'POST',
+      headers: buildAuthHeaders(serviceKey, {
+        'Content-Type': 'application/json',
+      }),
+      body: JSON.stringify({}),
+    },
+  )
+
+  if (!response.ok) {
+    throw new Error(`SUPABASE_SIGN_UPLOAD_FAILED_${response.status}`)
+  }
+
+  const data = (await response.json()) as { url?: string; token?: string }
+  if (!data.url) {
+    throw new Error('SUPABASE_SIGN_UPLOAD_INVALID_RESPONSE')
+  }
+
+  const uploadUrl = normalizeStorageUrl(baseUrl, data.url)
+  const token =
+    data.token ?? new URL(uploadUrl).searchParams.get('token') ?? ''
+
+  return {
+    uploadUrl,
+    token,
+    path: objectKey,
+  }
+}
+
+export async function uploadObjectDirect(
+  env: WorkerEnv,
+  objectKey: string,
+  body: ArrayBuffer | Uint8Array | string,
+  contentType: string,
+): Promise<void> {
+  const { baseUrl, bucket, serviceKey } = getStorageBase(env)
+  const encodedPath = encodeObjectPath(objectKey)
+
+  const response = await fetch(
+    `${baseUrl}/storage/v1/object/${encodeURIComponent(bucket)}/${encodedPath}`,
+    {
+      method: 'POST',
+      headers: buildAuthHeaders(serviceKey, {
+        'Content-Type': contentType,
+        'x-upsert': 'false',
+      }),
+      body,
+    },
+  )
+
+  if (!response.ok) {
+    throw new Error(`SUPABASE_UPLOAD_DIRECT_FAILED_${response.status}`)
+  }
+}
+
+export async function headObject(
+  env: WorkerEnv,
+  objectKey: string,
+): Promise<StorageObjectHead> {
+  const { baseUrl, bucket, serviceKey } = getStorageBase(env)
+  const encodedPath = encodeObjectPath(objectKey)
+
+  const response = await fetch(
+    `${baseUrl}/storage/v1/object/authenticated/${encodeURIComponent(bucket)}/${encodedPath}`,
+    {
+      method: 'HEAD',
+      headers: buildAuthHeaders(serviceKey),
+    },
+  )
+
+  if (response.status === 404 || response.status === 400) {
+    return { exists: false, sizeBytes: 0, contentType: '' }
+  }
+
+  if (!response.ok) {
+    throw new Error(`SUPABASE_HEAD_FAILED_${response.status}`)
+  }
+
+  const contentLength = Number(response.headers.get('Content-Length') ?? '0')
+  const contentType =
+    response.headers.get('Content-Type') ?? 'application/octet-stream'
+
+  return {
+    exists: true,
+    sizeBytes: Number.isFinite(contentLength) && contentLength >= 0 ? contentLength : 0,
+    contentType,
+  }
+}
+
+export async function downloadObjectText(
+  env: WorkerEnv,
+  objectKey: string,
+): Promise<string | null> {
+  const { baseUrl, bucket, serviceKey } = getStorageBase(env)
+  const encodedPath = encodeObjectPath(objectKey)
+
+  const response = await fetch(
+    `${baseUrl}/storage/v1/object/authenticated/${encodeURIComponent(bucket)}/${encodedPath}`,
+    {
+      method: 'GET',
+      headers: buildAuthHeaders(serviceKey),
+    },
+  )
+
+  if (response.status === 404 || response.status === 400) {
+    return null
+  }
+
+  if (!response.ok) {
+    throw new Error(`SUPABASE_DOWNLOAD_TEXT_FAILED_${response.status}`)
+  }
+
+  return response.text()
+}
+
+export async function createSignedDownloadUrl(
+  env: WorkerEnv,
+  objectKey: string,
+  expiresInSeconds: number,
+  downloadFilename?: string,
+): Promise<string> {
+  const { baseUrl, bucket, serviceKey } = getStorageBase(env)
+  const encodedPath = encodeObjectPath(objectKey)
+
+  const response = await fetch(
+    `${baseUrl}/storage/v1/object/sign/${encodeURIComponent(bucket)}/${encodedPath}`,
+    {
+      method: 'POST',
+      headers: buildAuthHeaders(serviceKey, {
+        'Content-Type': 'application/json',
+      }),
+      body: JSON.stringify({ expiresIn: expiresInSeconds }),
+    },
+  )
+
+  if (!response.ok) {
+    throw new Error(`SUPABASE_SIGN_DOWNLOAD_FAILED_${response.status}`)
+  }
+
+  const data = (await response.json()) as { signedURL?: string; signedUrl?: string }
+  const signedPath = data.signedURL ?? data.signedUrl
+  if (!signedPath) {
+    throw new Error('SUPABASE_SIGN_DOWNLOAD_INVALID_RESPONSE')
+  }
+
+  const fullUrl = new URL(normalizeStorageUrl(baseUrl, signedPath))
+  if (downloadFilename) {
+    fullUrl.searchParams.set('download', downloadFilename)
+  }
+
+  return fullUrl.toString()
+}
+
+export async function deleteObjects(
+  env: WorkerEnv,
+  objectKeys: string[],
+): Promise<{ deletedCount: number; failed: boolean }> {
+  if (objectKeys.length === 0) {
+    return { deletedCount: 0, failed: false }
+  }
+
+  const { baseUrl, bucket, serviceKey } = getStorageBase(env)
+
+  const response = await fetch(
+    `${baseUrl}/storage/v1/object/${encodeURIComponent(bucket)}`,
+    {
+      method: 'DELETE',
+      headers: buildAuthHeaders(serviceKey, {
+        'Content-Type': 'application/json',
+      }),
+      body: JSON.stringify({ prefixes: objectKeys }),
+    },
+  )
+
+  if (!response.ok) {
+    return { deletedCount: 0, failed: true }
+  }
+
+  return { deletedCount: objectKeys.length, failed: false }
+}

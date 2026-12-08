@@ -1,7 +1,38 @@
 export interface WorkerEnv extends Env {
-  STORAGE?: R2Bucket
   ACCESS_CODE_HMAC_SECRET?: string
-  R2_ACCOUNT_ID?: string
-  R2_ACCESS_KEY_ID?: string
-  R2_SECRET_ACCESS_KEY?: string
+  SUPABASE_SERVICE_ROLE_KEY?: string
+}
+
+export interface DropRow {
+  id: string
+  access_code_hash: string
+  status: 'pending' | 'active' | 'expired' | 'deleting'
+  total_size_bytes: number
+  item_count: number
+  created_at: string
+  expires_at: string
+}
+
+export interface ContentItemRow {
+  id: string
+  drop_id: string
+  content_type: 'text' | 'image' | 'file'
+  block_order: number
+  item_order: number
+  title: string | null
+  object_key: string
+  original_filename: string
+  stored_filename: string
+  mime_type: string
+  size_bytes: number
+  upload_status: 'pending' | 'uploaded' | 'failed'
+  created_at: string
+}
+
+export interface UploadSessionRow {
+  id: string
+  drop_id: string
+  status: 'pending' | 'uploading' | 'completed' | 'failed'
+  created_at: string
+  expires_at: string
 }

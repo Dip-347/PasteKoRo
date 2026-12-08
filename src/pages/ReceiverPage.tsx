@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import { Link, useParams, useSearchParams } from 'react-router-dom'
+import { BlobWriter, HttpReader, ZipWriter } from '@zip.js/zip.js'
 import {
   ArrowLeft,
   Clock,
@@ -42,6 +43,7 @@ export function ReceiverPage() {
     null,
   )
   const [actionNotice, setActionNotice] = useState<string | null>(null)
+  const [isZipping, setIsZipping] = useState(false)
 
   const loadDrop = useCallback(async () => {
     setActionNotice(null)
@@ -105,44 +107,117 @@ export function ReceiverPage() {
   }, [loadDrop])
 
   const handleDownloadItem = async (item: ContentItemMetadata) => {
-    if (state.status === 'loaded' && state.data.isPreviewOnly) {
+    setActionNotice(null)
+    if (state.status !== 'loaded') return
+
+    if (state.data.isPreviewOnly) {
       setActionNotice(
-        `Preview mode: "${item.originalFilename}" is sample UI data. Real direct-from-R2 downloads will be enabled in Phase 5.`,
+        `Preview mode: "${item.originalFilename}" is sample UI data. Enter a real Drop code to download from private Supabase Storage.`,
       )
       return
     }
 
-    const res = await dropApiService.requestItemDownload(item.id)
+    const res = await dropApiService.requestItemDownload(
+      item.id,
+      state.data.accessCode,
+      'download',
+    )
     if (!res.ok) {
       setActionNotice(res.error.message)
       return
     }
+
+    const link = document.createElement('a')
+    link.href = res.data.downloadUrl
+    link.download = res.data.filename
+    link.rel = 'noopener noreferrer'
+    document.body.appendChild(link)
+    link.click()
+    link.remove()
+  }
+
+  const handlePreviewDocument = async (item: ContentItemMetadata) => {
+    setActionNotice(null)
+    if (state.status !== 'loaded') return
+
+    if (state.data.isPreviewOnly) {
+      setActionNotice(
+        `Preview mode: Document preview for "${item.originalFilename}" (${item.mimeType}) works on live Drops stored in Supabase Storage.`,
+      )
+      return
+    }
+
+    const res = await dropApiService.requestItemDownload(
+      item.id,
+      state.data.accessCode,
+      'preview',
+    )
+    if (!res.ok) {
+      setActionNotice(res.error.message)
+      return
+    }
+
     window.open(res.data.downloadUrl, '_blank', 'noopener,noreferrer')
   }
 
-  const handlePreviewDocument = (item: ContentItemMetadata) => {
-    if (state.status === 'loaded' && state.data.isPreviewOnly) {
-      setActionNotice(
-        `Preview mode: Document preview for "${item.originalFilename}" (${item.mimeType}) will stream from R2 in Phase 5.`,
-      )
-      return
-    }
-    setActionNotice(
-      `Document preview for "${item.originalFilename}" requires active backend streaming (Phase 5).`,
-    )
-  }
-
   const handleDownloadAllZip = async () => {
-    if (state.status === 'loaded' && state.data.isPreviewOnly) {
+    setActionNotice(null)
+    if (state.status !== 'loaded') return
+
+    if (state.data.isPreviewOnly) {
       setActionNotice(
-        'Preview mode: Download All (ZIP) will fetch real files from R2 and package them efficiently with zip.js in Phase 5.',
+        'Preview mode: Download All (ZIP) packages real files on live Drops.',
       )
       return
     }
 
-    const res = await dropApiService.prepareDownloadAll(code)
-    if (!res.ok) {
-      setActionNotice(res.error.message)
+    setIsZipping(true)
+    try {
+      const res = await dropApiService.prepareDownloadAll(state.data.accessCode)
+      if (!res.ok) {
+        setActionNotice(res.error.message)
+        return
+      }
+
+      if (res.data.items.length === 0) {
+        setActionNotice('No downloadable files found in this Drop.')
+        return
+      }
+
+      const zipWriter = new ZipWriter(new BlobWriter('application/zip'))
+      const usedNames = new Set<string>()
+
+      for (const item of res.data.items) {
+        let entryName = item.filename
+        let counter = 1
+        while (usedNames.has(entryName)) {
+          const dot = item.filename.lastIndexOf('.')
+          entryName =
+            dot > 0
+              ? `${item.filename.slice(0, dot)} (${counter})${item.filename.slice(dot)}`
+              : `${item.filename} (${counter})`
+          counter += 1
+        }
+        usedNames.add(entryName)
+
+        await zipWriter.add(entryName, new HttpReader(item.downloadUrl))
+      }
+
+      const zipBlob = await zipWriter.close()
+      const objectUrl = URL.createObjectURL(zipBlob)
+      const link = document.createElement('a')
+      link.href = objectUrl
+      link.download = `PasteKoRo-${state.data.accessCode}.zip`
+      document.body.appendChild(link)
+      link.click()
+      link.remove()
+      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 10_000)
+    } catch {
+      setActionNotice(
+        'Failed to generate ZIP archive. Please try downloading files individually.',
+      )
+    } finally {
+      setIsZipping(false)
     }
   }
 
@@ -205,17 +280,9 @@ export function ReceiverPage() {
         return (
           <ErrorStateCard
             variant="backend-pending"
-            title="Backend verification not connected yet"
-            description={`Access code ${code} passed format validation, but live verification requires the Cloudflare Workers + D1 API (Phases 3–4).`}
-            detail="No code lookup was faked. Once the Worker API is connected, valid codes will load their stored Drops here."
-            extraActions={
-              <Link
-                to={`/drop/${code}?preview=demo`}
-                className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-5 py-2.5 text-sm font-semibold text-slate-700 transition-colors hover:border-indigo-200 hover:bg-indigo-50 hover:text-indigo-700"
-              >
-                <span>Open Receiver UI Preview</span>
-              </Link>
-            }
+            title="API connection not configured"
+            description="This frontend build does not have VITE_API_BASE_URL configured yet."
+            onRetry={() => void loadDrop()}
           />
         )
       }
@@ -244,10 +311,9 @@ export function ReceiverPage() {
           >
             <Info className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" aria-hidden="true" />
             <p>
-              <strong>UI Preview Mode (Sample Data):</strong> This page shows
-              how a retrieved Drop renders in its original Creator block order.
-              Real code verification, R2 downloads, and ZIP packaging activate in
-              Phases 3–5.
+              <strong>UI Preview Mode (Sample Data):</strong> Showing sample
+              receiver layout. Create a live Drop to test real Supabase Storage
+              downloads and previews.
             </p>
           </div>
         )}
@@ -287,11 +353,21 @@ export function ReceiverPage() {
             {downloadableCount > 0 && (
               <button
                 type="button"
-                onClick={handleDownloadAllZip}
-                className="inline-flex shrink-0 items-center justify-center gap-2 rounded-2xl bg-indigo-600 px-5 py-3 text-sm font-semibold text-white shadow-sm shadow-indigo-600/25 transition-colors hover:bg-indigo-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-2"
+                onClick={() => void handleDownloadAllZip()}
+                disabled={isZipping}
+                className="inline-flex shrink-0 items-center justify-center gap-2 rounded-2xl bg-indigo-600 px-5 py-3 text-sm font-semibold text-white shadow-sm shadow-indigo-600/25 transition-colors hover:bg-indigo-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-60"
               >
-                <Download className="h-4 w-4" aria-hidden="true" />
-                <span>Download All (ZIP)</span>
+                {isZipping ? (
+                  <>
+                    <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                    <span>Preparing ZIP...</span>
+                  </>
+                ) : (
+                  <>
+                    <Download className="h-4 w-4" aria-hidden="true" />
+                    <span>Download All (ZIP)</span>
+                  </>
+                )}
               </button>
             )}
           </div>
@@ -312,7 +388,7 @@ export function ReceiverPage() {
           items={data.items}
           onInspectImage={setActiveImage}
           onDownloadItem={(item) => void handleDownloadItem(item)}
-          onPreviewDocument={handlePreviewDocument}
+          onPreviewDocument={(item) => void handlePreviewDocument(item)}
         />
       </div>
     )

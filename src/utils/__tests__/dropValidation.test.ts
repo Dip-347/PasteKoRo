@@ -34,7 +34,7 @@ describe('dropValidation', () => {
     expect(videoErr).toContain('video uploads are not supported')
   })
 
-  it('enforces 100 MB per-file and 500 MB per-Drop limits', () => {
+  it('enforces 50 MB per-file and 200 MB per-Drop Supabase Free limits', () => {
     const overIndividual = validateIncomingFile(
       {
         name: 'huge.zip',
@@ -43,17 +43,17 @@ describe('dropValidation', () => {
       },
       0,
     )
-    expect(overIndividual).toContain('100 MB')
+    expect(overIndividual).toContain('50 MB')
 
     const overTotal = validateIncomingFile(
       {
         name: 'extra.pdf',
-        size: 50 * 1024 * 1024,
+        size: 40 * 1024 * 1024,
         type: 'application/pdf',
       },
-      460 * 1024 * 1024,
+      170 * 1024 * 1024,
     )
-    expect(overTotal).toContain('500 MB')
+    expect(overTotal).toContain('200 MB')
 
     const valid = validateIncomingFile(
       { name: 'assignment.pdf', size: 5 * 1024 * 1024, type: 'application/pdf' },

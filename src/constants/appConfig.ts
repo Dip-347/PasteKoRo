@@ -9,10 +9,10 @@ export const APP_META = {
 } as const
 
 export const DROP_LIMITS = {
-  maxFileSizeMB: 100,
-  maxFileSizeBytes: 100 * 1024 * 1024,
-  maxDropSizeMB: 500,
-  maxDropSizeBytes: 500 * 1024 * 1024,
+  maxFileSizeMB: 50,
+  maxFileSizeBytes: 50 * 1024 * 1024,
+  maxDropSizeMB: 200,
+  maxDropSizeBytes: 200 * 1024 * 1024,
   expirationDays: 7,
   accessCodeLength: 6,
   videoSupported: false,
