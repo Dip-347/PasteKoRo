@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="pk-grad" x1="8" y1="6" x2="56" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4F46E5" />
+      <stop offset="100%" stop-color="#7C3AED" />
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="16" fill="url(#pk-grad)" />
+  <path
+    d="M22 18h14a8 8 0 0 1 8 8v18a4 4 0 0 1-4 4H24a4 4 0 0 1-4-4V22a4 4 0 0 1 2-4Z"
+    fill="white"
+    fill-opacity="0.18"
+  />
+  <path
+    d="M24 20h11l9 9v15a2 2 0 0 1-2 2H24a2 2 0 0 1-2-2V22a2 2 0 0 1 2-2Z"
+    stroke="white"
+    stroke-width="3"
+    stroke-linejoin="round"
+  />
+  <path d="M35 20v9h9" stroke="white" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" />
+  <path d="M27 35h10M27 40h6" stroke="white" stroke-width="3" stroke-linecap="round" />
+</svg>
