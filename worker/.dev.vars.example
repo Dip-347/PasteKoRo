@@ -1,0 +1,9 @@
+# Local development secrets template for Cloudflare Wrangler (.dev.vars)
+# Copy to worker/.dev.vars (gitignored) for local development only.
+# For production, set secrets via `wrangler secret put <NAME>`.
+# NEVER commit real secrets to Git.
+
+ACCESS_CODE_HMAC_SECRET=replace-with-local-dev-random-hex-secret
+R2_ACCOUNT_ID=replace-with-cloudflare-account-id
+R2_ACCESS_KEY_ID=replace-with-r2-s3-access-key-id
+R2_SECRET_ACCESS_KEY=replace-with-r2-s3-secret-access-key

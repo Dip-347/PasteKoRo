@@ -10,10 +10,15 @@ dist-ssr/
 .env
 .env.*
 !.env.example
+.dev.vars
+.dev.vars.*
+!.dev.vars.example
 
 # Platform local state
 .netlify/
 .wrangler/
+worker/.wrangler/
+worker/node_modules/
 
 # Editor & OS files
 .vscode/*

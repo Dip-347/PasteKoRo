@@ -1,0 +1,56 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "pastekoro-api",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-04-01",
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "pastekoro-db",
+      "database_id": "518bced3-2fe4-4f23-91c4-95c2a64f10b0",
+      "migrations_dir": "migrations"
+    }
+  ],
+  // R2 bucket binding will be enabled immediately after R2 is activated in the Cloudflare Dashboard
+  // and private bucket "pastekoro-storage" is created:
+  // "r2_buckets": [
+  //   {
+  //     "binding": "STORAGE",
+  //     "bucket_name": "pastekoro-storage"
+  //   }
+  // ],
+  "vars": {
+    "ENVIRONMENT": "production",
+    "ALLOWED_ORIGINS": "https://pastekoro.netlify.app",
+    "MAX_FILE_SIZE_BYTES": "104857600",
+    "MAX_DROP_SIZE_BYTES": "524288000",
+    "DROP_EXPIRATION_DAYS": "7",
+    "R2_BUCKET_NAME": "pastekoro-storage"
+  },
+  "env": {
+    "dev": {
+      "d1_databases": [
+        {
+          "binding": "DB",
+          "database_name": "pastekoro-db",
+          "database_id": "518bced3-2fe4-4f23-91c4-95c2a64f10b0",
+          "migrations_dir": "migrations"
+        }
+      ],
+      "vars": {
+        "ENVIRONMENT": "development",
+        "ALLOWED_ORIGINS": "http://localhost:5173,http://127.0.0.1:5173,https://pastekoro.netlify.app",
+        "MAX_FILE_SIZE_BYTES": "104857600",
+        "MAX_DROP_SIZE_BYTES": "524288000",
+        "DROP_EXPIRATION_DAYS": "7",
+        "R2_BUCKET_NAME": "pastekoro-storage"
+      }
+    }
+  }
+}

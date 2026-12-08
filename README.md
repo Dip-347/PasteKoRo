@@ -34,3 +34,16 @@ npm run build
 
 - **Phase 1:** Project Foundation & Initial Deployment (completed)
 - **Phase 2:** Complete Frontend Development & Production Deployment (completed)
+- **Phase 3:** Cloudflare Infrastructure Setup — Worker (`pastekoro-api`), D1 (`pastekoro-db` + migrations), strict CORS & HMAC secret configured (R2 bucket activation pending manual Cloudflare Dashboard opt-in)
+
+## Backend Worker (`worker/`)
+
+```bash
+cd worker
+npm install
+npm run types
+npm run typecheck
+npm test
+npm run migrate:local
+npm run deploy
+```
