@@ -24,15 +24,27 @@ export function isVideoFile(file: { name: string; type: string }): boolean {
 }
 
 export function isImageFile(file: { name: string; type: string }): boolean {
-  if (file.type.toLowerCase().startsWith('image/')) {
+  const mime = file.type.toLowerCase()
+  const ext = getFileExtension(file.name)
+  // Never treat SVG as a raster previewable photo (security: active XML/script vector)
+  if (mime === 'image/svg+xml' || ext === '.svg') {
+    return false
+  }
+  if (mime.startsWith('image/')) {
     return true
   }
-  const ext = getFileExtension(file.name)
-  return ['.jpg', '.jpeg', '.png', '.webp', '.gif', '.bmp', '.avif', '.svg'].includes(ext)
+  return ['.jpg', '.jpeg', '.png', '.webp', '.gif', '.bmp', '.avif'].includes(ext)
 }
 
 export function isPreviewableFile(mimeType: string, filename: string): boolean {
-  const normalized = mimeType.toLowerCase()
+  const normalized = mimeType.split(';')[0].trim().toLowerCase()
+  if (
+    normalized === 'image/svg+xml' ||
+    normalized === 'text/html' ||
+    normalized === 'application/xhtml+xml'
+  ) {
+    return false
+  }
   if ((PREVIEWABLE_IMAGE_MIME_TYPES as readonly string[]).includes(normalized)) {
     return true
   }
@@ -40,6 +52,9 @@ export function isPreviewableFile(mimeType: string, filename: string): boolean {
     return true
   }
   const ext = getFileExtension(filename)
+  if (normalized && normalized !== 'application/octet-stream') {
+    return false
+  }
   return ['.pdf', '.txt', '.jpg', '.jpeg', '.png', '.webp'].includes(ext)
 }
 

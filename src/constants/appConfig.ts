@@ -9,10 +9,16 @@ export const APP_META = {
 } as const
 
 export const DROP_LIMITS = {
+  // Enforced per-file cap matching Supabase Storage Free plan hard limit (50 MB).
+  // 100 MB single-file uploads require a provider-plan or infrastructure upgrade.
   maxFileSizeMB: 50,
   maxFileSizeBytes: 50 * 1024 * 1024,
-  maxDropSizeMB: 200,
-  maxDropSizeBytes: 200 * 1024 * 1024,
+  // Per-Drop application cap (500 MB), bounded by backend's 900 MB global safety quota.
+  maxDropSizeMB: 500,
+  maxDropSizeBytes: 500 * 1024 * 1024,
+  // Files >= 6 MB use Supabase TUS resumable uploads with 6 MB chunks.
+  resumableThresholdBytes: 6 * 1024 * 1024,
+  tusChunkSizeBytes: 6 * 1024 * 1024,
   expirationDays: 7,
   accessCodeLength: 6,
   videoSupported: false,
@@ -33,11 +39,16 @@ export const BLOCKED_VIDEO_EXTENSIONS = [
   '.ogv',
 ] as const
 
+export const COMPRESSIBLE_IMAGE_MIME_TYPES = [
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+] as const
+
 export const PREVIEWABLE_IMAGE_MIME_TYPES = [
   'image/jpeg',
   'image/png',
   'image/webp',
-  'image/gif',
 ] as const
 
 export const PREVIEWABLE_DOCUMENT_MIME_TYPES = [

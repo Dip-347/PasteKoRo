@@ -36,6 +36,7 @@ npm run build
 - **Phase 2:** Complete Frontend Development & Production Deployment (completed)
 - **Phase 3:** Cloudflare Infrastructure Setup — Worker (`pastekoro-api`), D1 (`pastekoro-db` + migrations), Supabase Storage (`pastekoro-storage` private bucket) (completed)
 - **Phase 4:** Backend API & Drop Management — Full Drop lifecycle, CSPRNG + HMAC-SHA256 6-digit codes, D1-backed hashed-IP rate limiting (`0002_rate_limits.sql`), magic-byte content verification, direct signed uploads/downloads, and live frontend integration (completed)
+- **Phase 5:** File Management, Uploads & Downloads — Client-side image compression (`browser-image-compression`) with magic-byte verification & fallback, TUS resumable uploads (`tus-js-client`, 6 MB chunks for ≥ 6 MB files) + idempotent retry, safe TXT/PDF/Image previews, individual downloads, and streaming ZIP downloads (`@zip.js/zip.js`) with progress and duplicate-name deduplication (completed)
 
 ## Backend Worker (`worker/`)
 

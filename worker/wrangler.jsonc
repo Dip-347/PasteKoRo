@@ -23,7 +23,7 @@
     "SUPABASE_URL": "https://dmglhbwurtxmepzdlyvl.supabase.co",
     "SUPABASE_STORAGE_BUCKET": "pastekoro-storage",
     "MAX_FILE_SIZE_BYTES": "52428800",
-    "MAX_DROP_SIZE_BYTES": "209715200",
+    "MAX_DROP_SIZE_BYTES": "524288000",
     "GLOBAL_STORAGE_QUOTA_BYTES": "943718400",
     "DROP_EXPIRATION_DAYS": "7"
   },
@@ -43,7 +43,7 @@
         "SUPABASE_URL": "https://dmglhbwurtxmepzdlyvl.supabase.co",
         "SUPABASE_STORAGE_BUCKET": "pastekoro-storage",
         "MAX_FILE_SIZE_BYTES": "52428800",
-        "MAX_DROP_SIZE_BYTES": "209715200",
+        "MAX_DROP_SIZE_BYTES": "524288000",
         "GLOBAL_STORAGE_QUOTA_BYTES": "943718400",
         "DROP_EXPIRATION_DAYS": "7"
       }

@@ -19,7 +19,6 @@ const PREVIEWABLE_INLINE_MIME_TYPES = new Set([
   'image/jpeg',
   'image/png',
   'image/webp',
-  'image/gif',
 ])
 
 export function isValid6DigitCode(code: string): boolean {

@@ -24,6 +24,7 @@ import {
   createSignedUploadUrl,
   deleteObjects,
   downloadObjectText,
+  getResumableUploadEndpoint,
   headObject,
   isSupabaseStorageConfigured,
   readObjectHeaderBytes,
@@ -43,16 +44,45 @@ const MAX_CODE_COLLISION_RETRIES = 10
 const MAX_BLOCKS_PER_DROP = 50
 const MAX_ITEMS_PER_DROP = 100
 const MAX_TEXT_BLOCK_BYTES = 5 * 1024 * 1024 // 5 MB UTF-8 per text block
+const RESUMABLE_THRESHOLD_BYTES = 6 * 1024 * 1024 // 6 MB (Supabase TUS chunk size)
+const TUS_CHUNK_SIZE_BYTES = 6 * 1024 * 1024
 
 function getLimits(env: WorkerEnv) {
   return {
-    maxFileSizeBytes: Number(env.MAX_FILE_SIZE_BYTES ?? '52428800'), // 50 MB
-    maxDropSizeBytes: Number(env.MAX_DROP_SIZE_BYTES ?? '209715200'), // 200 MB
+    maxFileSizeBytes: Number(env.MAX_FILE_SIZE_BYTES ?? '52428800'), // 50 MB (Supabase Free cap)
+    maxDropSizeBytes: Number(env.MAX_DROP_SIZE_BYTES ?? '524288000'), // 500 MB
     globalStorageQuotaBytes: Number(
       env.GLOBAL_STORAGE_QUOTA_BYTES ?? '943718400',
-    ), // 900 MB
+    ), // 900 MB safety cap
     expirationDays: Number(env.DROP_EXPIRATION_DAYS ?? '7'),
   }
+}
+
+async function getGlobalUsedBytes(
+  env: WorkerEnv,
+  excludeItemId?: string,
+): Promise<number> {
+  const activeDropsRow = await env.DB.prepare(
+    "SELECT COALESCE(SUM(total_size_bytes), 0) AS total FROM drops WHERE status = 'active'",
+  ).first<{ total: number }>()
+
+  const pendingItemsRow = excludeItemId
+    ? await env.DB.prepare(
+        `SELECT COALESCE(SUM(ci.size_bytes), 0) AS total
+         FROM content_items ci
+         JOIN drops d ON d.id = ci.drop_id
+         WHERE d.status = 'pending' AND ci.upload_status != 'failed' AND ci.id != ?`,
+      )
+        .bind(excludeItemId)
+        .first<{ total: number }>()
+    : await env.DB.prepare(
+        `SELECT COALESCE(SUM(ci.size_bytes), 0) AS total
+         FROM content_items ci
+         JOIN drops d ON d.id = ci.drop_id
+         WHERE d.status = 'pending' AND ci.upload_status != 'failed'`,
+      ).first<{ total: number }>()
+
+  return (activeDropsRow?.total ?? 0) + (pendingItemsRow?.total ?? 0)
 }
 
 async function parseJsonBody<T>(request: Request): Promise<T | null> {
@@ -193,11 +223,8 @@ export async function handleInitDrop(
   }
 
   const limits = getLimits(env)
-  const usageRow = await env.DB.prepare(
-    "SELECT COALESCE(SUM(total_size_bytes), 0) AS total FROM drops WHERE status IN ('active', 'pending')",
-  ).first<{ total: number }>()
-
-  if ((usageRow?.total ?? 0) >= limits.globalStorageQuotaBytes) {
+  const globalUsed = await getGlobalUsedBytes(env)
+  if (globalUsed >= limits.globalStorageQuotaBytes) {
     return errorJsonResponse(
       'STORAGE_QUOTA_REACHED',
       'Temporary storage capacity is currently full. Please try again later.',
@@ -244,6 +271,11 @@ export async function handleInitDrop(
       limits: {
         maxFileSizeBytes: limits.maxFileSizeBytes,
         maxDropSizeBytes: limits.maxDropSizeBytes,
+        availableGlobalBytes: Math.max(
+          0,
+          limits.globalStorageQuotaBytes - globalUsed,
+        ),
+        resumableThresholdBytes: RESUMABLE_THRESHOLD_BYTES,
       },
     },
     201,
@@ -255,6 +287,7 @@ interface CreateUploadBody {
   dropId?: string
   uploadSessionId?: string
   sessionToken?: string
+  retryItemId?: string
   contentType?: 'text' | 'image' | 'file'
   blockOrder?: number
   itemOrder?: number
@@ -267,8 +300,12 @@ interface CreateUploadBody {
 
 /**
  * POST /api/uploads/create
- * - For text blocks: validates & uploads UTF-8 content directly to private Supabase Storage.
- * - For image/file items: validates limits & returns a short-lived signed Supabase upload URL.
+ * - Supports idempotent retries via `retryItemId` (reuses the same D1 item row
+ *   so retrying a failed upload never creates duplicate D1 records or items).
+ * - For text blocks: stores UTF-8 content directly in private Supabase Storage.
+ * - For image/file items: validates 50 MB per-file, 500 MB per-Drop, and 900 MB
+ *   global safety quota, and returns restricted signed upload authorization
+ *   (ordinary signed PUT for < 6 MB, TUS resumable signed token for >= 6 MB).
  */
 export async function handleCreateUpload(
   request: Request,
@@ -331,16 +368,55 @@ export async function handleCreateUpload(
     )
   }
 
+  // If retrying an existing pending/failed item, verify ownership and clean up old partial object
+  let existingRetryItem: ContentItemRow | null = null
+  if (typeof body.retryItemId === 'string' && body.retryItemId.trim().length > 0) {
+    existingRetryItem = await env.DB.prepare(
+      'SELECT * FROM content_items WHERE id = ? AND drop_id = ?',
+    )
+      .bind(body.retryItemId.trim(), sessionCheck.drop.id)
+      .first<ContentItemRow>()
+
+    if (!existingRetryItem) {
+      return errorJsonResponse(
+        'NOT_FOUND',
+        'Retry target item does not belong to this Drop.',
+        404,
+        allowedOrigin,
+      )
+    }
+
+    if (existingRetryItem.upload_status === 'uploaded') {
+      return jsonResponse(
+        {
+          itemId: existingRetryItem.id,
+          uploaded: true,
+          sizeBytes: existingRetryItem.size_bytes,
+          expiresAt: sessionCheck.session.expires_at,
+        },
+        200,
+        allowedOrigin,
+      )
+    }
+  }
+
   const limits = getLimits(env)
-  const dropStatsRow = await env.DB.prepare(
-    "SELECT COALESCE(SUM(size_bytes), 0) AS total, COUNT(*) AS cnt FROM content_items WHERE drop_id = ? AND upload_status != 'failed'",
-  )
-    .bind(sessionCheck.drop.id)
-    .first<{ total: number; cnt: number }>()
+  const dropStatsRow = existingRetryItem
+    ? await env.DB.prepare(
+        "SELECT COALESCE(SUM(size_bytes), 0) AS total, COUNT(*) AS cnt FROM content_items WHERE drop_id = ? AND upload_status != 'failed' AND id != ?",
+      )
+        .bind(sessionCheck.drop.id, existingRetryItem.id)
+        .first<{ total: number; cnt: number }>()
+    : await env.DB.prepare(
+        "SELECT COALESCE(SUM(size_bytes), 0) AS total, COUNT(*) AS cnt FROM content_items WHERE drop_id = ? AND upload_status != 'failed'",
+      )
+        .bind(sessionCheck.drop.id)
+        .first<{ total: number; cnt: number }>()
+
   const currentDropTotal = dropStatsRow?.total ?? 0
   const currentItemCount = dropStatsRow?.cnt ?? 0
 
-  if (currentItemCount >= MAX_ITEMS_PER_DROP) {
+  if (!existingRetryItem && currentItemCount >= MAX_ITEMS_PER_DROP) {
     return errorJsonResponse(
       'VALIDATION_ERROR',
       `A Drop may contain at most ${MAX_ITEMS_PER_DROP} content items.`,
@@ -349,7 +425,8 @@ export async function handleCreateUpload(
     )
   }
 
-  const itemId = crypto.randomUUID()
+  const globalUsed = await getGlobalUsedBytes(env, existingRetryItem?.id)
+  const itemId = existingRetryItem ? existingRetryItem.id : crypto.randomUUID()
   const objectKey = buildRandomObjectKey(sessionCheck.drop.id)
   const createdAt = new Date().toISOString()
 
@@ -382,6 +459,14 @@ export async function handleCreateUpload(
         allowedOrigin,
       )
     }
+    if (globalUsed + sizeBytes > limits.globalStorageQuotaBytes) {
+      return errorJsonResponse(
+        'STORAGE_QUOTA_REACHED',
+        'Temporary storage capacity is currently full. Please try again later.',
+        503,
+        allowedOrigin,
+      )
+    }
 
     const safeTitle =
       typeof body.title === 'string' && body.title.trim().length > 0
@@ -391,6 +476,10 @@ export async function handleCreateUpload(
       body.filename ?? (safeTitle ? `${safeTitle}.txt` : `text-${blockOrder + 1}.txt`),
       'text.txt',
     )
+
+    if (existingRetryItem) {
+      await deleteObjects(env, [existingRetryItem.object_key])
+    }
 
     try {
       await uploadObjectDirect(
@@ -412,23 +501,42 @@ export async function handleCreateUpload(
       )
     }
 
+    const itemStmt = existingRetryItem
+      ? env.DB.prepare(
+          `UPDATE content_items
+             SET block_order = ?, item_order = ?, title = ?, object_key = ?,
+                 original_filename = ?, mime_type = 'text/plain; charset=utf-8',
+                 size_bytes = ?, upload_status = 'uploaded'
+           WHERE id = ? AND drop_id = ?`,
+        ).bind(
+          blockOrder,
+          itemOrder,
+          safeTitle,
+          objectKey,
+          originalFilename,
+          sizeBytes,
+          itemId,
+          sessionCheck.drop.id,
+        )
+      : env.DB.prepare(
+          `INSERT INTO content_items
+            (id, drop_id, content_type, block_order, item_order, title, object_key, original_filename, stored_filename, mime_type, size_bytes, upload_status, created_at)
+           VALUES (?, ?, 'text', ?, ?, ?, ?, ?, ?, 'text/plain; charset=utf-8', ?, 'uploaded', ?)`,
+        ).bind(
+          itemId,
+          sessionCheck.drop.id,
+          blockOrder,
+          itemOrder,
+          safeTitle,
+          objectKey,
+          originalFilename,
+          itemId,
+          sizeBytes,
+          createdAt,
+        )
+
     await env.DB.batch([
-      env.DB.prepare(
-        `INSERT INTO content_items
-          (id, drop_id, content_type, block_order, item_order, title, object_key, original_filename, stored_filename, mime_type, size_bytes, upload_status, created_at)
-         VALUES (?, ?, 'text', ?, ?, ?, ?, ?, ?, 'text/plain; charset=utf-8', ?, 'uploaded', ?)`,
-      ).bind(
-        itemId,
-        sessionCheck.drop.id,
-        blockOrder,
-        itemOrder,
-        safeTitle,
-        objectKey,
-        originalFilename,
-        itemId,
-        sizeBytes,
-        createdAt,
-      ),
+      itemStmt,
       env.DB.prepare(
         "UPDATE upload_sessions SET status = 'uploading' WHERE id = ? AND status = 'pending'",
       ).bind(sessionCheck.session.id),
@@ -487,7 +595,20 @@ export async function handleCreateUpload(
     )
   }
 
+  if (globalUsed + sizeBytes > limits.globalStorageQuotaBytes) {
+    return errorJsonResponse(
+      'STORAGE_QUOTA_REACHED',
+      'Temporary storage capacity is currently full. Please try again later.',
+      503,
+      allowedOrigin,
+    )
+  }
+
   const safeMimeType = sanitizeContentType(rawMimeType, contentType)
+
+  if (existingRetryItem) {
+    await deleteObjects(env, [existingRetryItem.object_key])
+  }
 
   let signedUpload: { uploadUrl: string; token: string; path: string }
   try {
@@ -505,39 +626,137 @@ export async function handleCreateUpload(
     )
   }
 
+  const itemStmt = existingRetryItem
+    ? env.DB.prepare(
+        `UPDATE content_items
+           SET content_type = ?, block_order = ?, item_order = ?, object_key = ?,
+               original_filename = ?, mime_type = ?, size_bytes = ?, upload_status = 'pending'
+         WHERE id = ? AND drop_id = ?`,
+      ).bind(
+        contentType,
+        blockOrder,
+        itemOrder,
+        objectKey,
+        originalFilename,
+        safeMimeType,
+        sizeBytes,
+        itemId,
+        sessionCheck.drop.id,
+      )
+    : env.DB.prepare(
+        `INSERT INTO content_items
+          (id, drop_id, content_type, block_order, item_order, title, object_key, original_filename, stored_filename, mime_type, size_bytes, upload_status, created_at)
+         VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, 'pending', ?)`,
+      ).bind(
+        itemId,
+        sessionCheck.drop.id,
+        contentType,
+        blockOrder,
+        itemOrder,
+        objectKey,
+        originalFilename,
+        itemId,
+        safeMimeType,
+        sizeBytes,
+        createdAt,
+      )
+
   await env.DB.batch([
-    env.DB.prepare(
-      `INSERT INTO content_items
-        (id, drop_id, content_type, block_order, item_order, title, object_key, original_filename, stored_filename, mime_type, size_bytes, upload_status, created_at)
-       VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, 'pending', ?)`,
-    ).bind(
-      itemId,
-      sessionCheck.drop.id,
-      contentType,
-      blockOrder,
-      itemOrder,
-      objectKey,
-      originalFilename,
-      itemId,
-      safeMimeType,
-      sizeBytes,
-      createdAt,
-    ),
+    itemStmt,
     env.DB.prepare(
       "UPDATE upload_sessions SET status = 'uploading' WHERE id = ? AND status = 'pending'",
     ).bind(sessionCheck.session.id),
   ])
 
+  const useTus = sizeBytes >= RESUMABLE_THRESHOLD_BYTES && Boolean(signedUpload.token)
+
   return jsonResponse(
     {
       itemId,
+      uploadMethod: useTus ? 'tus' : 'signed-put',
       uploadUrl: signedUpload.uploadUrl,
       contentType: safeMimeType,
       expiresAt: sessionCheck.session.expires_at,
+      ...(useTus
+        ? {
+            resumable: {
+              endpoint: getResumableUploadEndpoint(env),
+              token: signedUpload.token,
+              bucketName: env.SUPABASE_STORAGE_BUCKET ?? 'pastekoro-storage',
+              objectName: objectKey,
+              chunkSizeBytes: TUS_CHUNK_SIZE_BYTES,
+            },
+          }
+        : {}),
     },
     201,
     allowedOrigin,
   )
+}
+
+interface RemovePendingItemBody {
+  dropId?: string
+  uploadSessionId?: string
+  sessionToken?: string
+  itemId?: string
+}
+
+/**
+ * POST /api/uploads/remove
+ * Removes a single pending/uploaded item from an active PENDING Drop (before finalization)
+ * and deletes its Supabase Storage object so removed items never become orphans.
+ */
+export async function handleRemovePendingItem(
+  request: Request,
+  env: WorkerEnv,
+  allowedOrigin: string | null,
+): Promise<Response> {
+  const missingSecret = requireBackendSecrets(env, allowedOrigin)
+  if (missingSecret) return missingSecret
+
+  const body = await parseJsonBody<RemovePendingItemBody>(request)
+  if (!body || !body.itemId) {
+    return errorJsonResponse(
+      'VALIDATION_ERROR',
+      'dropId, uploadSessionId, sessionToken, and itemId are required.',
+      400,
+      allowedOrigin,
+    )
+  }
+
+  const sessionCheck = await verifyActiveUploadSession(
+    env,
+    body.dropId ?? '',
+    body.uploadSessionId ?? '',
+    body.sessionToken ?? '',
+  )
+  if (!sessionCheck.ok) {
+    return errorJsonResponse(
+      sessionCheck.code,
+      sessionCheck.message,
+      sessionCheck.status,
+      allowedOrigin,
+    )
+  }
+
+  const item = await env.DB.prepare(
+    'SELECT * FROM content_items WHERE id = ? AND drop_id = ?',
+  )
+    .bind(body.itemId, sessionCheck.drop.id)
+    .first<ContentItemRow>()
+
+  if (!item) {
+    return jsonResponse({ removed: true, itemId: body.itemId }, 200, allowedOrigin)
+  }
+
+  await deleteObjects(env, [item.object_key])
+  await env.DB.prepare(
+    'DELETE FROM content_items WHERE id = ? AND drop_id = ?',
+  )
+    .bind(item.id, sessionCheck.drop.id)
+    .run()
+
+  return jsonResponse({ removed: true, itemId: item.id }, 200, allowedOrigin)
 }
 
 interface CompleteUploadBody {
@@ -550,8 +769,9 @@ interface CompleteUploadBody {
 /**
  * POST /api/uploads/complete
  * Verifies the uploaded object exists in private Supabase Storage, checks its real
- * stored byte size, and inspects leading magic bytes so user-provided MIME types
- * or renamed video/active-web files are never blindly trusted.
+ * stored byte size against per-file, per-Drop, and global quota limits, and inspects
+ * leading magic bytes so user-provided MIME types or renamed video/active-web files
+ * are never blindly trusted.
  */
 export async function handleCompleteUpload(
   request: Request,
@@ -687,6 +907,22 @@ export async function handleCompleteUpload(
     )
   }
 
+  const globalUsedExcludingItem = await getGlobalUsedBytes(env, item.id)
+  if (globalUsedExcludingItem + verifiedSize > limits.globalStorageQuotaBytes) {
+    await deleteObjects(env, [item.object_key])
+    await env.DB.prepare(
+      "UPDATE content_items SET upload_status = 'failed' WHERE id = ?",
+    )
+      .bind(item.id)
+      .run()
+    return errorJsonResponse(
+      'STORAGE_QUOTA_REACHED',
+      'Temporary storage capacity is currently full. Please try again later.',
+      503,
+      allowedOrigin,
+    )
+  }
+
   // Magic-byte content inspection (do not blindly trust client MIME types)
   let verifiedMimeType = item.mime_type
   try {
@@ -768,12 +1004,14 @@ interface FinalizeDropBody {
   dropId?: string
   uploadSessionId?: string
   sessionToken?: string
+  itemOrders?: Array<{ itemId: string; blockOrder: number; itemOrder: number }>
 }
 
 /**
  * POST /api/drops/finalize
- * Verifies all items uploaded cleanly, generates collision-free 6-digit access code,
- * stores HMAC hash in D1, sets exact 7-day UTC expiry, and activates the Drop.
+ * Verifies all items uploaded cleanly, applies any final Creator block reordering,
+ * generates collision-free 6-digit access code, stores HMAC hash in D1, sets exact
+ * 7-day UTC expiry, and activates the Drop.
  */
 export async function handleFinalizeDrop(
   request: Request,
@@ -806,6 +1044,35 @@ export async function handleFinalizeDrop(
       sessionCheck.status,
       allowedOrigin,
     )
+  }
+
+  // Apply final Creator block/item ordering if blocks were reordered during retries
+  if (Array.isArray(body.itemOrders) && body.itemOrders.length > 0) {
+    const orderStatements = body.itemOrders
+      .filter(
+        (entry) =>
+          typeof entry.itemId === 'string' &&
+          Number.isInteger(entry.blockOrder) &&
+          entry.blockOrder >= 0 &&
+          entry.blockOrder < MAX_BLOCKS_PER_DROP &&
+          Number.isInteger(entry.itemOrder) &&
+          entry.itemOrder >= 0 &&
+          entry.itemOrder < MAX_ITEMS_PER_DROP,
+      )
+      .map((entry) =>
+        env.DB.prepare(
+          'UPDATE content_items SET block_order = ?, item_order = ? WHERE id = ? AND drop_id = ?',
+        ).bind(
+          entry.blockOrder,
+          entry.itemOrder,
+          entry.itemId,
+          sessionCheck.drop.id,
+        ),
+      )
+
+    if (orderStatements.length > 0) {
+      await env.DB.batch(orderStatements)
+    }
   }
 
   const itemsResult = await env.DB.prepare(
@@ -1083,7 +1350,10 @@ export async function handleGetDropByCode(
         } else {
           textContent = fetched
         }
-      } else if (row.content_type === 'image') {
+      } else if (
+        row.content_type === 'image' &&
+        isSafePreviewMimeType(row.mime_type)
+      ) {
         try {
           previewUrl = await createSignedDownloadUrl(
             env,
@@ -1148,6 +1418,8 @@ interface DownloadItemBody {
  * POST /api/download/:itemId
  * Requires valid accessCode belonging to the item's parent active Drop, preventing
  * cross-drop unauthorized access even if an itemId is guessed.
+ * Uses server-verified MIME type to restrict inline previews strictly to JPG, PNG,
+ * WebP, PDF, and TXT; all other types always receive Content-Disposition: attachment.
  */
 export async function handleDownloadItem(
   request: Request,
@@ -1260,6 +1532,7 @@ export async function handleDownloadItem(
       downloadUrl,
       filename: item.original_filename,
       mimeType: item.mime_type,
+      previewable: isSafePreviewMimeType(item.mime_type),
       expiresAt,
     },
     200,

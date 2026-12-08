@@ -4,20 +4,32 @@ export type DropStatus = 'pending' | 'active' | 'expired' | 'deleting'
 
 export type UploadItemStatus = 'ready' | 'uploading' | 'uploaded' | 'error'
 
+export type DraftCompressionStatus =
+  | 'compressing'
+  | 'compressed'
+  | 'kept-original'
+  | 'skipped'
+  | 'fallback'
+
 export interface DraftFileItem {
   id: string
+  remoteItemId?: string
   file: File
   name: string
+  originalSizeBytes: number
   sizeBytes: number
   mimeType: string
   previewUrl?: string
   status: UploadItemStatus
   progressPercent: number
   errorMessage?: string
+  compressionStatus?: DraftCompressionStatus
+  compressionNote?: string
 }
 
 export interface TextDraftBlock {
   id: string
+  remoteItemId?: string
   type: 'text'
   title: string
   content: string
@@ -89,6 +101,7 @@ export type DropApiErrorCode =
   | 'MISSING_FILE'
   | 'RATE_LIMITED'
   | 'VALIDATION_ERROR'
+  | 'ABORTED'
   | 'SERVER_ERROR'
   | 'NETWORK_ERROR'
 

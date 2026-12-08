@@ -34,7 +34,7 @@ describe('dropValidation', () => {
     expect(videoErr).toContain('video uploads are not supported')
   })
 
-  it('enforces 50 MB per-file and 200 MB per-Drop Supabase Free limits', () => {
+  it('enforces 50 MB per-file and 500 MB per-Drop limits', () => {
     const overIndividual = validateIncomingFile(
       {
         name: 'huge.zip',
@@ -51,9 +51,9 @@ describe('dropValidation', () => {
         size: 40 * 1024 * 1024,
         type: 'application/pdf',
       },
-      170 * 1024 * 1024,
+      470 * 1024 * 1024,
     )
-    expect(overTotal).toContain('200 MB')
+    expect(overTotal).toContain('500 MB')
 
     const valid = validateIncomingFile(
       { name: 'assignment.pdf', size: 5 * 1024 * 1024, type: 'application/pdf' },
@@ -90,10 +90,12 @@ describe('dropValidation', () => {
     expect(calculateDraftTotalBytes(validBlocks)).toBe(21)
   })
 
-  it('identifies safely previewable formats vs download-by-default', () => {
+  it('identifies safely previewable formats vs download-by-default (never SVG/HTML/DOCX)', () => {
     expect(isPreviewableFile('application/pdf', 'doc.pdf')).toBe(true)
     expect(isPreviewableFile('image/png', 'pic.png')).toBe(true)
     expect(isPreviewableFile('text/plain', 'readme.txt')).toBe(true)
+    expect(isPreviewableFile('image/svg+xml', 'vector.svg')).toBe(false)
+    expect(isPreviewableFile('text/html', 'index.html')).toBe(false)
     expect(
       isPreviewableFile(
         'application/vnd.openxmlformats-officedocument.wordprocessingml.document',

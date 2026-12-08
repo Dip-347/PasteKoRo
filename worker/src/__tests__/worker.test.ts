@@ -42,9 +42,21 @@ function createInMemoryD1(): { db: D1Database; state: InMemoryDbState } {
         if (query.includes('SUM(total_size_bytes)')) {
           let total = 0
           for (const d of state.drops.values()) {
-            if (d.status === 'active' || d.status === 'pending') {
+            if (d.status === 'active') {
               total += d.total_size_bytes
             }
+          }
+          return { total } as T
+        }
+        if (query.includes('JOIN drops d ON d.id = ci.drop_id')) {
+          const excludeId = query.includes('ci.id != ?') ? String(params[0]) : null
+          let total = 0
+          for (const item of state.items.values()) {
+            const parent = state.drops.get(item.drop_id)
+            if (!parent || parent.status !== 'pending') continue
+            if (item.upload_status === 'failed') continue
+            if (excludeId && item.id === excludeId) continue
+            total += item.size_bytes
           }
           return { total } as T
         }
@@ -219,6 +231,37 @@ function createInMemoryD1(): { db: D1Database; state: InMemoryDbState } {
             upload_status: 'pending',
             created_at: createdAt,
           })
+        } else if (query.includes("UPDATE content_items SET block_order = ?, item_order = ?")) {
+          const [blockOrder, itemOrder, id] = params as [number, number, string]
+          const item = state.items.get(id)
+          if (item) {
+            item.block_order = blockOrder
+            item.item_order = itemOrder
+          }
+        } else if (query.includes('UPDATE content_items') && query.includes("upload_status = 'pending'")) {
+          const [contentType, blockOrder, itemOrder, objectKey, originalFilename, mimeType, sizeBytes, id] = params as [
+            'image' | 'file',
+            number,
+            number,
+            string,
+            string,
+            string,
+            number,
+            string,
+          ]
+          const item = state.items.get(id)
+          if (item) {
+            item.content_type = contentType
+            item.block_order = blockOrder
+            item.item_order = itemOrder
+            item.object_key = objectKey
+            item.original_filename = originalFilename
+            item.mime_type = mimeType
+            item.size_bytes = sizeBytes
+            item.upload_status = 'pending'
+          }
+        } else if (query.startsWith('DELETE FROM content_items WHERE id = ? AND drop_id = ?')) {
+          state.items.delete(String(params[0]))
         } else if (query.includes("UPDATE content_items SET upload_status = 'uploaded'")) {
           const [sizeBytes, mimeType, id] = params as [number, string, string]
           const item = state.items.get(id)
@@ -308,7 +351,7 @@ function createEnv(db: D1Database, overrides: Partial<WorkerEnv> = {}): WorkerEn
     SUPABASE_URL: 'https://dmglhbwurtxmepzdlyvl.supabase.co',
     SUPABASE_STORAGE_BUCKET: 'pastekoro-storage',
     MAX_FILE_SIZE_BYTES: '52428800',
-    MAX_DROP_SIZE_BYTES: '209715200',
+    MAX_DROP_SIZE_BYTES: '524288000',
     GLOBAL_STORAGE_QUOTA_BYTES: '943718400',
     DROP_EXPIRATION_DAYS: '7',
     ACCESS_CODE_HMAC_SECRET: 'test-hmac-secret-for-unit-tests',
@@ -704,5 +747,114 @@ describe('pastekoro-api Worker with Supabase Storage + D1', () => {
     const cleanup = await deleteDropAndStorageObjects(env, finalized.dropId)
     expect(cleanup.dbDeleted).toBe(true)
     expect(state.drops.size).toBe(0)
+  })
+
+  it('supports idempotent retryItemId without duplicate D1 rows, TUS metadata for >=6MB files, and single-item removal', async () => {
+    const { db, state } = createInMemoryD1()
+    const env = createEnv(db)
+    const deletedKeys: string[] = []
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        const method = (init?.method ?? 'GET').toUpperCase()
+        if (method === 'POST' && url.includes('/storage/v1/object/upload/sign/')) {
+          const objectPath = decodeURIComponent(url.split('/pastekoro-storage/')[1])
+          return new Response(
+            JSON.stringify({
+              url: `/object/upload/sign/pastekoro-storage/${objectPath}?token=tus-sig-token`,
+              token: 'tus-sig-token',
+            }),
+            { status: 200 },
+          )
+        }
+        if (method === 'DELETE' && url.endsWith('/storage/v1/object/pastekoro-storage')) {
+          const parsed = JSON.parse(String(init?.body ?? '{}')) as { prefixes?: string[] }
+          deletedKeys.push(...(parsed.prefixes ?? []))
+          return new Response('[]', { status: 200 })
+        }
+        return new Response('Unhandled', { status: 500 })
+      }),
+    )
+
+    const initRes = await worker.fetch(
+      new Request('https://pastekoro-api.example/api/drops/init', { method: 'POST', body: '{}' }),
+      env,
+      mockCtx,
+    )
+    const session = (await initRes.json()) as {
+      dropId: string
+      uploadSessionId: string
+      sessionToken: string
+    }
+
+    // 1. 8 MB file should receive TUS resumable metadata
+    const bigAuthRes = await worker.fetch(
+      new Request('https://pastekoro-api.example/api/uploads/create', {
+        method: 'POST',
+        body: JSON.stringify({
+          ...session,
+          contentType: 'file',
+          blockOrder: 0,
+          itemOrder: 0,
+          filename: 'slides.pdf',
+          mimeType: 'application/pdf',
+          sizeBytes: 8 * 1024 * 1024,
+        }),
+      }),
+      env,
+      mockCtx,
+    )
+    expect(bigAuthRes.status).toBe(201)
+    const firstAuth = (await bigAuthRes.json()) as {
+      itemId: string
+      uploadMethod: string
+      resumable?: { endpoint: string; token: string; chunkSizeBytes: number }
+    }
+    expect(firstAuth.uploadMethod).toBe('tus')
+    expect(firstAuth.resumable?.endpoint).toBe(
+      'https://dmglhbwurtxmepzdlyvl.storage.supabase.co/storage/v1/upload/resumable',
+    )
+    expect(firstAuth.resumable?.token).toBe('tus-sig-token')
+    expect(firstAuth.resumable?.chunkSizeBytes).toBe(6 * 1024 * 1024)
+    expect(state.items.size).toBe(1)
+
+    // 2. Retry same item via retryItemId -> reuses exact same D1 row (no duplicate!)
+    const retryRes = await worker.fetch(
+      new Request('https://pastekoro-api.example/api/uploads/create', {
+        method: 'POST',
+        body: JSON.stringify({
+          ...session,
+          retryItemId: firstAuth.itemId,
+          contentType: 'file',
+          blockOrder: 0,
+          itemOrder: 0,
+          filename: 'slides.pdf',
+          mimeType: 'application/pdf',
+          sizeBytes: 8 * 1024 * 1024,
+        }),
+      }),
+      env,
+      mockCtx,
+    )
+    expect(retryRes.status).toBe(201)
+    const retryAuth = (await retryRes.json()) as { itemId: string }
+    expect(retryAuth.itemId).toBe(firstAuth.itemId)
+    expect(state.items.size).toBe(1) // Zero duplicate D1 rows!
+    expect(deletedKeys).toHaveLength(1) // Old partial object cleaned up!
+
+    // 3. Remove pending item cleanly via /api/uploads/remove
+    const removeRes = await worker.fetch(
+      new Request('https://pastekoro-api.example/api/uploads/remove', {
+        method: 'POST',
+        body: JSON.stringify({ ...session, itemId: firstAuth.itemId }),
+      }),
+      env,
+      mockCtx,
+    )
+    expect(removeRes.status).toBe(200)
+    expect(state.items.size).toBe(0)
+    expect(deletedKeys).toHaveLength(2)
   })
 })

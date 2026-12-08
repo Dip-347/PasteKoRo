@@ -73,6 +73,25 @@ export function isSupabaseStorageConfigured(env: WorkerEnv): boolean {
   )
 }
 
+/**
+ * Returns Supabase's direct storage hostname TUS resumable upload endpoint
+ * (`https://<ref>.storage.supabase.co/storage/v1/upload/resumable`) per official docs.
+ */
+export function getResumableUploadEndpoint(env: WorkerEnv): string {
+  const { baseUrl } = getStorageBase(env)
+  const parsed = new URL(baseUrl)
+  if (
+    parsed.hostname.endsWith('.supabase.co') &&
+    !parsed.hostname.endsWith('.storage.supabase.co')
+  ) {
+    parsed.hostname = parsed.hostname.replace(
+      /\.supabase\.co$/,
+      '.storage.supabase.co',
+    )
+  }
+  return `${parsed.origin}/storage/v1/upload/resumable`
+}
+
 export async function checkBucketHealth(
   env: WorkerEnv,
 ): Promise<

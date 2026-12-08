@@ -9,6 +9,7 @@ import {
   handleFinalizeDrop,
   handleGetDropByCode,
   handleInitDrop,
+  handleRemovePendingItem,
 } from './drops'
 import { handleHealthCheck } from './health'
 
@@ -35,6 +36,10 @@ export async function routeRequest(
 
   if (method === 'POST' && pathname === '/api/uploads/complete') {
     return handleCompleteUpload(request, env, allowedOrigin)
+  }
+
+  if (method === 'POST' && pathname === '/api/uploads/remove') {
+    return handleRemovePendingItem(request, env, allowedOrigin)
   }
 
   if (method === 'POST' && pathname === '/api/drops/finalize') {

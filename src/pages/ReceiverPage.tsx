@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import { Link, useParams, useSearchParams } from 'react-router-dom'
-import { BlobWriter, HttpReader, ZipWriter } from '@zip.js/zip.js'
+import { BlobWriter, HttpReader, TextReader, ZipWriter } from '@zip.js/zip.js'
 import {
   ArrowLeft,
   Clock,
@@ -12,6 +12,7 @@ import {
 } from 'lucide-react'
 import { ErrorStateCard } from '../components/common/ErrorStateCard'
 import { PageLayout } from '../components/layout/PageLayout'
+import { DocumentPreviewModal } from '../components/receiver/DocumentPreviewModal'
 import { ImageLightboxModal } from '../components/receiver/ImageLightboxModal'
 import { ReceiverBlocks } from '../components/receiver/ReceiverBlocks'
 import { PREVIEW_SAMPLE_DROP } from '../dev/mockDropData'
@@ -27,11 +28,22 @@ import {
   formatRemainingLifetime,
   formatUtcTimestamp,
 } from '../utils/formatters'
+import {
+  makeTextBlockFilename,
+  makeUniqueZipEntryName,
+} from '../utils/zipHelpers'
 
 type ReceiverState =
   | { status: 'loading' }
   | { status: 'loaded'; data: RetrievedDrop }
   | { status: 'error'; error: DropApiError }
+
+interface ActiveDocumentPreview {
+  item: ContentItemMetadata
+  url: string | null
+  isLoading: boolean
+  errorMessage: string | null
+}
 
 export function ReceiverPage() {
   const { code = '' } = useParams()
@@ -42,8 +54,14 @@ export function ReceiverPage() {
   const [activeImage, setActiveImage] = useState<ContentItemMetadata | null>(
     null,
   )
+  const [activeDoc, setActiveDoc] = useState<ActiveDocumentPreview | null>(null)
   const [actionNotice, setActionNotice] = useState<string | null>(null)
-  const [isZipping, setIsZipping] = useState(false)
+  const [zipProgress, setZipProgress] = useState<{
+    active: boolean
+    completed: number
+    total: number
+    currentFilename: string
+  }>({ active: false, completed: 0, total: 0, currentFilename: '' })
 
   const loadDrop = useCallback(async () => {
     setActionNotice(null)
@@ -147,17 +165,46 @@ export function ReceiverPage() {
       return
     }
 
+    setActiveDoc({
+      item,
+      url: null,
+      isLoading: true,
+      errorMessage: null,
+    })
+
     const res = await dropApiService.requestItemDownload(
       item.id,
       state.data.accessCode,
       'preview',
     )
+
     if (!res.ok) {
-      setActionNotice(res.error.message)
+      setActiveDoc({
+        item,
+        url: null,
+        isLoading: false,
+        errorMessage: res.error.message,
+      })
       return
     }
 
-    window.open(res.data.downloadUrl, '_blank', 'noopener,noreferrer')
+    if (res.data.previewable === false) {
+      setActiveDoc({
+        item,
+        url: null,
+        isLoading: false,
+        errorMessage:
+          'This file type cannot be safely previewed in the browser. Click Download instead.',
+      })
+      return
+    }
+
+    setActiveDoc({
+      item: { ...item, mimeType: res.data.mimeType || item.mimeType },
+      url: res.data.downloadUrl,
+      isLoading: false,
+      errorMessage: null,
+    })
   }
 
   const handleDownloadAllZip = async () => {
@@ -171,37 +218,78 @@ export function ReceiverPage() {
       return
     }
 
-    setIsZipping(true)
+    const textItems = state.data.items.filter(
+      (i) => i.contentType === 'text' && typeof i.textContent === 'string',
+    )
+    const downloadableItemsCount = state.data.items.filter(
+      (i) => i.contentType !== 'text',
+    ).length
+    const totalEntries = downloadableItemsCount + textItems.length
+
+    if (totalEntries === 0) {
+      setActionNotice('No downloadable content found in this Drop.')
+      return
+    }
+
+    setZipProgress({
+      active: true,
+      completed: 0,
+      total: totalEntries,
+      currentFilename: 'Requesting secure download links...',
+    })
+
     try {
-      const res = await dropApiService.prepareDownloadAll(state.data.accessCode)
-      if (!res.ok) {
-        setActionNotice(res.error.message)
+      const manifestRes =
+        downloadableItemsCount > 0
+          ? await dropApiService.prepareDownloadAll(state.data.accessCode)
+          : { ok: true as const, data: { dropId: state.data.drop.id, items: [] } }
+
+      if (!manifestRes.ok) {
+        setActionNotice(manifestRes.error.message)
         return
       }
 
-      if (res.data.items.length === 0) {
-        setActionNotice('No downloadable files found in this Drop.')
-        return
-      }
-
-      const zipWriter = new ZipWriter(new BlobWriter('application/zip'))
+      const zipWriter = new ZipWriter(new BlobWriter('application/zip'), {
+        bufferedWrite: true,
+      })
       const usedNames = new Set<string>()
+      let completedCount = 0
 
-      for (const item of res.data.items) {
-        let entryName = item.filename
-        let counter = 1
-        while (usedNames.has(entryName)) {
-          const dot = item.filename.lastIndexOf('.')
-          entryName =
-            dot > 0
-              ? `${item.filename.slice(0, dot)} (${counter})${item.filename.slice(dot)}`
-              : `${item.filename} (${counter})`
-          counter += 1
-        }
-        usedNames.add(entryName)
-
-        await zipWriter.add(entryName, new HttpReader(item.downloadUrl))
+      // 1. Add Text blocks in original order as UTF-8 .txt files
+      for (const textItem of textItems) {
+        const entryName = makeUniqueZipEntryName(
+          makeTextBlockFilename(textItem.blockOrder, textItem.title),
+          usedNames,
+        )
+        setZipProgress({
+          active: true,
+          completed: completedCount,
+          total: totalEntries,
+          currentFilename: entryName,
+        })
+        await zipWriter.add(entryName, new TextReader(textItem.textContent ?? ''))
+        completedCount += 1
       }
+
+      // 2. Stream uploaded files/images from short-lived signed URLs via HttpReader
+      for (const fileItem of manifestRes.data.items) {
+        const entryName = makeUniqueZipEntryName(fileItem.filename, usedNames)
+        setZipProgress({
+          active: true,
+          completed: completedCount,
+          total: totalEntries,
+          currentFilename: entryName,
+        })
+        await zipWriter.add(entryName, new HttpReader(fileItem.downloadUrl))
+        completedCount += 1
+      }
+
+      setZipProgress({
+        active: true,
+        completed: totalEntries,
+        total: totalEntries,
+        currentFilename: 'Finalizing ZIP archive...',
+      })
 
       const zipBlob = await zipWriter.close()
       const objectUrl = URL.createObjectURL(zipBlob)
@@ -217,7 +305,12 @@ export function ReceiverPage() {
         'Failed to generate ZIP archive. Please try downloading files individually.',
       )
     } finally {
-      setIsZipping(false)
+      setZipProgress({
+        active: false,
+        completed: 0,
+        total: 0,
+        currentFilename: '',
+      })
     }
   }
 
@@ -309,9 +402,10 @@ export function ReceiverPage() {
     }
 
     const { data } = state
-    const downloadableCount = data.items.filter(
-      (item) => item.contentType !== 'text',
-    ).length
+    const zipPercent =
+      zipProgress.total > 0
+        ? Math.round((zipProgress.completed / zipProgress.total) * 100)
+        : 0
 
     return (
       <div className="space-y-6">
@@ -361,17 +455,19 @@ export function ReceiverPage() {
               </div>
             </div>
 
-            {downloadableCount > 0 && (
+            {data.items.length > 0 && (
               <button
                 type="button"
                 onClick={() => void handleDownloadAllZip()}
-                disabled={isZipping}
+                disabled={zipProgress.active}
                 className="inline-flex shrink-0 items-center justify-center gap-2 rounded-2xl bg-indigo-600 px-5 py-3 text-sm font-semibold text-white shadow-sm shadow-indigo-600/25 transition-colors hover:bg-indigo-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-60"
               >
-                {isZipping ? (
+                {zipProgress.active ? (
                   <>
                     <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                    <span>Preparing ZIP...</span>
+                    <span>
+                      Preparing ZIP ({zipProgress.completed}/{zipProgress.total})
+                    </span>
                   </>
                 ) : (
                   <>
@@ -382,6 +478,25 @@ export function ReceiverPage() {
               </button>
             )}
           </div>
+
+          {zipProgress.active && (
+            <div className="mt-5 border-t border-slate-100 pt-4">
+              <div className="flex items-center justify-between text-xs text-slate-600">
+                <span className="truncate font-medium">
+                  Packaging: {zipProgress.currentFilename}
+                </span>
+                <span className="ml-3 shrink-0 font-mono font-semibold text-indigo-700">
+                  {zipPercent}%
+                </span>
+              </div>
+              <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-slate-100">
+                <div
+                  className="h-full rounded-full bg-indigo-600 transition-all duration-200"
+                  style={{ width: `${zipPercent}%` }}
+                />
+              </div>
+            </div>
+          )}
         </section>
 
         {actionNotice && (
@@ -424,6 +539,15 @@ export function ReceiverPage() {
       <ImageLightboxModal
         item={activeImage}
         onClose={() => setActiveImage(null)}
+        onDownload={(item) => void handleDownloadItem(item)}
+      />
+
+      <DocumentPreviewModal
+        item={activeDoc?.item ?? null}
+        previewUrl={activeDoc?.url ?? null}
+        isLoading={activeDoc?.isLoading ?? false}
+        errorMessage={activeDoc?.errorMessage ?? null}
+        onClose={() => setActiveDoc(null)}
         onDownload={(item) => void handleDownloadItem(item)}
       />
     </PageLayout>

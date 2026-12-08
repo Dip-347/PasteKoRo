@@ -9,6 +9,7 @@ import {
   Image,
   Loader2,
   Sparkles,
+  XCircle,
 } from 'lucide-react'
 import { AddMoreMenu } from '../components/create/AddMoreMenu'
 import { FileBlockCard } from '../components/create/FileBlockCard'
@@ -16,7 +17,11 @@ import { PhotoBlockCard } from '../components/create/PhotoBlockCard'
 import { TextBlockCard } from '../components/create/TextBlockCard'
 import { PageLayout } from '../components/layout/PageLayout'
 import { DROP_LIMITS } from '../constants/appConfig'
-import { dropApiService, uploadFileToSignedUrl } from '../services/dropApi'
+import {
+  dropApiService,
+  uploadAuthorizedFile,
+  type ActiveUploadHandle,
+} from '../services/dropApi'
 import type {
   ContentBlockType,
   DraftContentBlock,
@@ -34,6 +39,13 @@ import {
   validateIncomingFile,
 } from '../utils/dropValidation'
 import { formatBytes } from '../utils/formatters'
+import { compressImageSafely } from '../utils/imageCompression'
+
+interface PendingSession {
+  dropId: string
+  uploadSessionId: string
+  sessionToken: string
+}
 
 const INITIAL_OPTIONS: Array<{
   type: ContentBlockType
@@ -56,7 +68,7 @@ const INITIAL_OPTIONS: Array<{
   {
     type: 'image',
     title: 'Upload Photos',
-    description: 'Select multiple photos with live previews before generating.',
+    description: 'Select multiple photos with automatic compression and previews.',
     hint: `Max ${DROP_LIMITS.maxFileSizeMB} MB per photo`,
     icon: Image,
     iconBg: 'bg-violet-50 text-violet-600',
@@ -81,15 +93,25 @@ export function CreateDropPage() {
   const [submitProgressText, setSubmitProgressText] = useState('')
   const [submitError, setSubmitError] = useState<string | null>(null)
 
+  const pendingSessionRef = useRef<PendingSession | null>(null)
+  const activeUploadRef = useRef<ActiveUploadHandle | null>(null)
+  const cancelledRef = useRef(false)
   const previewUrlsRef = useRef<Set<string>>(new Set())
 
   useEffect(() => {
     const urls = previewUrlsRef.current
     return () => {
+      activeUploadRef.current?.abort()
       urls.forEach((url) => URL.revokeObjectURL(url))
       urls.clear()
     }
   }, [])
+
+  const isCompressingAny = blocks.some(
+    (b) =>
+      b.type === 'image' &&
+      b.items.some((item) => item.compressionStatus === 'compressing'),
+  )
 
   const validation = validateDropDraft(blocks)
   const totalBytes = validation.totalSizeBytes
@@ -107,19 +129,36 @@ export function CreateDropPage() {
     setBlocks((prev) => moveBlock(prev, index, direction))
   }
 
+  const removeRemoteItemsIfPending = (remoteIds: string[]) => {
+    const session = pendingSessionRef.current
+    if (!session || remoteIds.length === 0) return
+    for (const itemId of remoteIds) {
+      void dropApiService.removePendingItem({ ...session, itemId })
+    }
+  }
+
   const handleRemoveBlock = (blockId: string) => {
-    setBlocks((prev) => {
-      const target = prev.find((b) => b.id === blockId)
-      if (target && target.type === 'image') {
-        target.items.forEach((item) => {
-          if (item.previewUrl) {
-            URL.revokeObjectURL(item.previewUrl)
-            previewUrlsRef.current.delete(item.previewUrl)
-          }
-        })
+    const target = blocks.find((b) => b.id === blockId)
+    if (target) {
+      if (target.type === 'text' && target.remoteItemId) {
+        removeRemoteItemsIfPending([target.remoteItemId])
+      } else if (target.type !== 'text') {
+        const remoteIds = target.items
+          .map((i) => i.remoteItemId)
+          .filter((id): id is string => Boolean(id))
+        removeRemoteItemsIfPending(remoteIds)
+        if (target.type === 'image') {
+          target.items.forEach((item) => {
+            if (item.previewUrl) {
+              URL.revokeObjectURL(item.previewUrl)
+              previewUrlsRef.current.delete(item.previewUrl)
+            }
+          })
+        }
       }
-      return removeBlockById(prev, blockId)
-    })
+    }
+
+    setBlocks((prev) => removeBlockById(prev, blockId))
     setSubmitError(null)
   }
 
@@ -183,11 +222,18 @@ export function CreateDropPage() {
         id: createBlockId(imagesOnly ? 'image' : 'file'),
         file,
         name: file.name,
+        originalSizeBytes: file.size,
         sizeBytes: file.size,
         mimeType: file.type || 'application/octet-stream',
         previewUrl,
         status: 'ready',
         progressPercent: 0,
+        ...(imagesOnly
+          ? {
+              compressionStatus: 'compressing' as const,
+              compressionNote: 'Optimizing image...',
+            }
+          : {}),
       })
     }
 
@@ -200,20 +246,53 @@ export function CreateDropPage() {
         ),
       )
       setSubmitError(null)
+
+      if (imagesOnly) {
+        for (const draftItem of accepted) {
+          void compressImageSafely(draftItem.file).then((outcome) => {
+            let nextPreviewUrl = draftItem.previewUrl
+            if (outcome.status === 'compressed') {
+              const newUrl = URL.createObjectURL(outcome.file)
+              previewUrlsRef.current.add(newUrl)
+              if (draftItem.previewUrl) {
+                URL.revokeObjectURL(draftItem.previewUrl)
+                previewUrlsRef.current.delete(draftItem.previewUrl)
+              }
+              nextPreviewUrl = newUrl
+            }
+
+            updateItemState(blockId, draftItem.id, {
+              file: outcome.file,
+              sizeBytes: outcome.finalSizeBytes,
+              mimeType: outcome.file.type || draftItem.mimeType,
+              previewUrl: nextPreviewUrl,
+              compressionStatus: outcome.status,
+              compressionNote: outcome.note,
+            })
+          })
+        }
+      }
     }
 
     return errors
   }
 
   const handleRemoveFileItem = (blockId: string, itemId: string) => {
+    const parent = blocks.find((b) => b.id === blockId)
+    if (parent && parent.type !== 'text') {
+      const target = parent.items.find((i) => i.id === itemId)
+      if (target?.remoteItemId) {
+        removeRemoteItemsIfPending([target.remoteItemId])
+      }
+      if (target?.previewUrl) {
+        URL.revokeObjectURL(target.previewUrl)
+        previewUrlsRef.current.delete(target.previewUrl)
+      }
+    }
+
     setBlocks((prev) =>
       prev.map((block) => {
         if (block.id !== blockId || block.type === 'text') return block
-        const target = block.items.find((i) => i.id === itemId)
-        if (target?.previewUrl) {
-          URL.revokeObjectURL(target.previewUrl)
-          previewUrlsRef.current.delete(target.previewUrl)
-        }
         return {
           ...block,
           items: block.items.filter((i) => i.id !== itemId),
@@ -232,47 +311,69 @@ export function CreateDropPage() {
     setSubmitError(null)
   }
 
+  const handleCancelUpload = () => {
+    cancelledRef.current = true
+    activeUploadRef.current?.abort()
+    activeUploadRef.current = null
+    setIsSubmitting(false)
+    setSubmitProgressText('')
+    setSubmitError(
+      'Upload paused/cancelled. Already-uploaded items are preserved — click Generate Access Code to resume or Retry any failed file.',
+    )
+  }
+
   const handleGenerateAccessCode = async () => {
     setShowValidation(true)
     setSubmitError(null)
+
+    if (isCompressingAny) {
+      setSubmitError('Please wait a moment for image compression to finish.')
+      return
+    }
 
     const currentValidation = validateDropDraft(blocks)
     if (!currentValidation.isValid) {
       return
     }
 
+    cancelledRef.current = false
     setIsSubmitting(true)
-    setSubmitProgressText('Initializing Drop...')
 
-    const initResult = await dropApiService.initDrop()
-    if (!initResult.ok) {
-      setIsSubmitting(false)
-      setSubmitProgressText('')
-      setSubmitError(initResult.error.message)
-      return
+    let session = pendingSessionRef.current
+    if (!session) {
+      setSubmitProgressText('Initializing Drop...')
+      const initResult = await dropApiService.initDrop()
+      if (!initResult.ok) {
+        setIsSubmitting(false)
+        setSubmitProgressText('')
+        setSubmitError(initResult.error.message)
+        return
+      }
+
+      session = {
+        dropId: initResult.data.dropId,
+        uploadSessionId: initResult.data.uploadSessionId,
+        sessionToken: initResult.data.sessionToken,
+      }
+      pendingSessionRef.current = session
     }
 
-    const session = {
-      dropId: initResult.data.dropId,
-      uploadSessionId: initResult.data.uploadSessionId,
-      sessionToken: initResult.data.sessionToken,
-    }
-
-    const abortAndFail = async (message: string) => {
-      await dropApiService.abortPendingDrop(session)
-      setIsSubmitting(false)
-      setSubmitProgressText('')
-      setSubmitError(message)
-    }
+    const finalItemOrders: Array<{
+      itemId: string
+      blockOrder: number
+      itemOrder: number
+    }> = []
 
     try {
       for (let blockIndex = 0; blockIndex < blocks.length; blockIndex += 1) {
+        if (cancelledRef.current) return
         const block = blocks[blockIndex]
 
         if (block.type === 'text') {
           setSubmitProgressText(`Saving text block #${blockIndex + 1}...`)
           const textRes = await dropApiService.uploadTextBlock({
             ...session,
+            retryItemId: block.remoteItemId,
             blockOrder: blockIndex,
             itemOrder: 0,
             title: block.title.trim() || undefined,
@@ -280,23 +381,51 @@ export function CreateDropPage() {
           })
 
           if (!textRes.ok) {
-            await abortAndFail(textRes.error.message)
+            setIsSubmitting(false)
+            setSubmitProgressText('')
+            setSubmitError(textRes.error.message)
             return
           }
+
+          setBlocks((prev) =>
+            prev.map((b) =>
+              b.id === block.id && b.type === 'text'
+                ? { ...b, remoteItemId: textRes.data.itemId }
+                : b,
+            ),
+          )
+          finalItemOrders.push({
+            itemId: textRes.data.itemId,
+            blockOrder: blockIndex,
+            itemOrder: 0,
+          })
           continue
         }
 
         for (let itemIndex = 0; itemIndex < block.items.length; itemIndex += 1) {
+          if (cancelledRef.current) return
           const item = block.items[itemIndex]
+
+          // Skip items already uploaded in this pending session (idempotent retry!)
+          if (item.status === 'uploaded' && item.remoteItemId) {
+            finalItemOrders.push({
+              itemId: item.remoteItemId,
+              blockOrder: blockIndex,
+              itemOrder: itemIndex,
+            })
+            continue
+          }
+
           setSubmitProgressText(`Uploading "${item.name}"...`)
           updateItemState(block.id, item.id, {
             status: 'uploading',
-            progressPercent: 5,
+            progressPercent: 2,
             errorMessage: undefined,
           })
 
           const authRes = await dropApiService.createUploadAuthorization({
             ...session,
+            retryItemId: item.remoteItemId,
             contentType: block.type,
             blockOrder: blockIndex,
             itemOrder: itemIndex,
@@ -310,65 +439,100 @@ export function CreateDropPage() {
               status: 'error',
               errorMessage: authRes.error.message,
             })
-            await abortAndFail(authRes.error.message)
+            setIsSubmitting(false)
+            setSubmitProgressText('')
+            setSubmitError(authRes.error.message)
             return
           }
 
-          const uploadRes = await uploadFileToSignedUrl(
-            authRes.data.uploadUrl,
-            item.file,
-            authRes.data.contentType,
-            (percent) => {
+          const remoteItemId = authRes.data.itemId
+          updateItemState(block.id, item.id, { remoteItemId })
+
+          if (!authRes.data.uploaded) {
+            const uploadRes = await uploadAuthorizedFile(
+              authRes.data,
+              item.file,
+              (percent) => {
+                updateItemState(block.id, item.id, {
+                  status: 'uploading',
+                  progressPercent: percent,
+                })
+              },
+              (handle) => {
+                activeUploadRef.current = handle
+              },
+            )
+            activeUploadRef.current = null
+
+            if (!uploadRes.ok) {
               updateItemState(block.id, item.id, {
-                status: 'uploading',
-                progressPercent: percent,
+                status: 'error',
+                progressPercent: 0,
+                errorMessage: uploadRes.error.message,
               })
-            },
-          )
+              setIsSubmitting(false)
+              setSubmitProgressText('')
+              setSubmitError(uploadRes.error.message)
+              return
+            }
 
-          if (!uploadRes.ok) {
-            updateItemState(block.id, item.id, {
-              status: 'error',
-              errorMessage: uploadRes.error.message,
+            const completeRes = await dropApiService.completeUpload({
+              ...session,
+              itemId: remoteItemId,
             })
-            await abortAndFail(uploadRes.error.message)
-            return
-          }
 
-          const completeRes = await dropApiService.completeUpload({
-            ...session,
-            itemId: authRes.data.itemId,
-          })
-
-          if (!completeRes.ok) {
-            updateItemState(block.id, item.id, {
-              status: 'error',
-              errorMessage: completeRes.error.message,
-            })
-            await abortAndFail(completeRes.error.message)
-            return
+            if (!completeRes.ok) {
+              updateItemState(block.id, item.id, {
+                status: 'error',
+                progressPercent: 0,
+                errorMessage: completeRes.error.message,
+              })
+              setIsSubmitting(false)
+              setSubmitProgressText('')
+              setSubmitError(completeRes.error.message)
+              return
+            }
           }
 
           updateItemState(block.id, item.id, {
             status: 'uploaded',
             progressPercent: 100,
+            remoteItemId,
+          })
+          finalItemOrders.push({
+            itemId: remoteItemId,
+            blockOrder: blockIndex,
+            itemOrder: itemIndex,
           })
         }
       }
 
+      if (cancelledRef.current) return
+
       setSubmitProgressText('Generating 6-digit access code...')
-      const finalizeResult = await dropApiService.finalizeDrop(session)
+      const finalizeResult = await dropApiService.finalizeDrop({
+        ...session,
+        itemOrders: finalItemOrders,
+      })
 
       if (!finalizeResult.ok) {
-        await abortAndFail(finalizeResult.error.message)
+        setIsSubmitting(false)
+        setSubmitProgressText('')
+        setSubmitError(finalizeResult.error.message)
         return
       }
 
+      pendingSessionRef.current = null
       setIsSubmitting(false)
       setSubmitProgressText('')
       navigate('/success', { state: { createdDrop: finalizeResult.data } })
     } catch {
-      await abortAndFail('Something went wrong while creating your Drop. Please retry.')
+      activeUploadRef.current = null
+      setIsSubmitting(false)
+      setSubmitProgressText('')
+      setSubmitError(
+        'Something went wrong while uploading. Click Retry on any failed item and try again.',
+      )
     }
   }
 
@@ -399,7 +563,6 @@ export function CreateDropPage() {
           </div>
         </div>
 
-        {/* Step 1: Initial 3 content options when empty */}
         {blocks.length === 0 ? (
           <section
             aria-label="Choose your first content block"
@@ -525,6 +688,7 @@ export function CreateDropPage() {
                       onRemoveItem={(itemId) =>
                         handleRemoveFileItem(block.id, itemId)
                       }
+                      onRetryItem={(itemId) => handleRetryFileItem(block.id, itemId)}
                       onMoveUp={() => handleMoveBlock(index, 'up')}
                       onMoveDown={() => handleMoveBlock(index, 'down')}
                       onRemove={() => handleRemoveBlock(block.id)}
@@ -554,10 +718,8 @@ export function CreateDropPage() {
               })}
             </div>
 
-            {/* Add More Block Control */}
             <AddMoreMenu onAddBlock={handleAddBlock} />
 
-            {/* Validation Errors */}
             {showValidation && validation.errors.length > 0 && (
               <div
                 role="alert"
@@ -575,7 +737,6 @@ export function CreateDropPage() {
               </div>
             )}
 
-            {/* API / Upload Error Banner */}
             {submitError && (
               <div
                 role="alert"
@@ -584,7 +745,7 @@ export function CreateDropPage() {
                 <div className="flex items-start gap-3">
                   <AlertCircle className="mt-0.5 h-5 w-5 shrink-0 text-rose-600" />
                   <div className="space-y-1">
-                    <p className="font-semibold">Unable to create Drop</p>
+                    <p className="font-semibold">Unable to complete Drop upload</p>
                     <p className="text-xs leading-relaxed sm:text-sm">
                       {submitError}
                     </p>
@@ -605,24 +766,42 @@ export function CreateDropPage() {
                 </p>
               </div>
 
-              <button
-                type="button"
-                onClick={handleGenerateAccessCode}
-                disabled={isSubmitting}
-                className="inline-flex shrink-0 items-center justify-center gap-2 rounded-xl bg-indigo-600 px-6 py-3 text-sm font-semibold text-white shadow-sm shadow-indigo-600/25 transition-colors hover:bg-indigo-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-60"
-              >
-                {isSubmitting ? (
-                  <>
-                    <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                    <span>{submitProgressText || 'Saving Drop...'}</span>
-                  </>
-                ) : (
-                  <>
-                    <Sparkles className="h-4 w-4" aria-hidden="true" />
-                    <span>Generate Access Code</span>
-                  </>
+              <div className="flex shrink-0 flex-wrap items-center gap-2.5">
+                {isSubmitting && (
+                  <button
+                    type="button"
+                    onClick={handleCancelUpload}
+                    className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white px-4 py-3 text-sm font-semibold text-slate-700 transition-colors hover:border-rose-200 hover:bg-rose-50 hover:text-rose-700"
+                  >
+                    <XCircle className="h-4 w-4" aria-hidden="true" />
+                    <span>Cancel</span>
+                  </button>
                 )}
-              </button>
+
+                <button
+                  type="button"
+                  onClick={() => void handleGenerateAccessCode()}
+                  disabled={isSubmitting || isCompressingAny}
+                  className="inline-flex items-center justify-center gap-2 rounded-xl bg-indigo-600 px-6 py-3 text-sm font-semibold text-white shadow-sm shadow-indigo-600/25 transition-colors hover:bg-indigo-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-60"
+                >
+                  {isSubmitting ? (
+                    <>
+                      <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                      <span>{submitProgressText || 'Saving Drop...'}</span>
+                    </>
+                  ) : isCompressingAny ? (
+                    <>
+                      <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                      <span>Optimizing photos...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Sparkles className="h-4 w-4" aria-hidden="true" />
+                      <span>Generate Access Code</span>
+                    </>
+                  )}
+                </button>
+              </div>
             </div>
           </div>
         )}
