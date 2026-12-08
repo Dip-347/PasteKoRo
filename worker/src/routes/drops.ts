@@ -1,6 +1,11 @@
 import { deleteDropAndStorageObjects } from '../lib/cleanup'
+import { inspectMagicBytes } from '../lib/fileInspector'
 import { logEvent } from '../lib/logger'
-import { checkRateLimit, getClientKey } from '../lib/rateLimit'
+import {
+  checkFailedLookupLockout,
+  enforceRateLimit,
+  recordFailedLookup,
+} from '../lib/rateLimit'
 import { errorJsonResponse, jsonResponse } from '../lib/response'
 import {
   buildRandomObjectKey,
@@ -21,6 +26,7 @@ import {
   downloadObjectText,
   headObject,
   isSupabaseStorageConfigured,
+  readObjectHeaderBytes,
   uploadObjectDirect,
 } from '../lib/supabaseStorage'
 import type {
@@ -34,6 +40,9 @@ const UPLOAD_SESSION_TTL_MS = 2 * 60 * 60 * 1000 // 2 hours
 const IMAGE_PREVIEW_SIGNED_TTL_SECONDS = 300 // 5 minutes
 const DOWNLOAD_SIGNED_TTL_SECONDS = 120 // 2 minutes
 const MAX_CODE_COLLISION_RETRIES = 10
+const MAX_BLOCKS_PER_DROP = 50
+const MAX_ITEMS_PER_DROP = 100
+const MAX_TEXT_BLOCK_BYTES = 5 * 1024 * 1024 // 5 MB UTF-8 per text block
 
 function getLimits(env: WorkerEnv) {
   return {
@@ -168,13 +177,18 @@ export async function handleInitDrop(
   const missingSecret = requireBackendSecrets(env, allowedOrigin)
   if (missingSecret) return missingSecret
 
-  const rate = checkRateLimit(getClientKey(request, 'init'), 30, 60_000)
+  const rate = await enforceRateLimit(request, env, 'init', {
+    limit: 20,
+    windowMs: 10 * 60 * 1000,
+    cooldownMs: 5 * 60 * 1000,
+  })
   if (!rate.allowed) {
     return errorJsonResponse(
       'RATE_LIMITED',
-      'Too many Drop creation attempts. Please wait a moment and try again.',
+      'Too many Drop creation attempts. Please wait a few minutes and try again.',
       429,
       allowedOrigin,
+      { 'Retry-After': String(rate.retryAfterSeconds) },
     )
   }
 
@@ -304,24 +318,36 @@ export async function handleCreateUpload(
   if (
     !Number.isInteger(blockOrder) ||
     blockOrder < 0 ||
+    blockOrder >= MAX_BLOCKS_PER_DROP ||
     !Number.isInteger(itemOrder) ||
-    itemOrder < 0
+    itemOrder < 0 ||
+    itemOrder >= MAX_ITEMS_PER_DROP
   ) {
     return errorJsonResponse(
       'VALIDATION_ERROR',
-      'blockOrder and itemOrder must be non-negative integers.',
+      `blockOrder must be 0–${MAX_BLOCKS_PER_DROP - 1} and itemOrder must be 0–${MAX_ITEMS_PER_DROP - 1}.`,
       400,
       allowedOrigin,
     )
   }
 
   const limits = getLimits(env)
-  const currentTotalRow = await env.DB.prepare(
-    "SELECT COALESCE(SUM(size_bytes), 0) AS total FROM content_items WHERE drop_id = ? AND upload_status != 'failed'",
+  const dropStatsRow = await env.DB.prepare(
+    "SELECT COALESCE(SUM(size_bytes), 0) AS total, COUNT(*) AS cnt FROM content_items WHERE drop_id = ? AND upload_status != 'failed'",
   )
     .bind(sessionCheck.drop.id)
-    .first<{ total: number }>()
-  const currentDropTotal = currentTotalRow?.total ?? 0
+    .first<{ total: number; cnt: number }>()
+  const currentDropTotal = dropStatsRow?.total ?? 0
+  const currentItemCount = dropStatsRow?.cnt ?? 0
+
+  if (currentItemCount >= MAX_ITEMS_PER_DROP) {
+    return errorJsonResponse(
+      'VALIDATION_ERROR',
+      `A Drop may contain at most ${MAX_ITEMS_PER_DROP} content items.`,
+      400,
+      allowedOrigin,
+    )
+  }
 
   const itemId = crypto.randomUUID()
   const objectKey = buildRandomObjectKey(sessionCheck.drop.id)
@@ -340,10 +366,10 @@ export async function handleCreateUpload(
 
     const encodedBytes = new TextEncoder().encode(rawText)
     const sizeBytes = encodedBytes.byteLength
-    if (sizeBytes > limits.maxFileSizeBytes) {
+    if (sizeBytes > Math.min(MAX_TEXT_BLOCK_BYTES, limits.maxFileSizeBytes)) {
       return errorJsonResponse(
         'FILE_TOO_LARGE',
-        'Text block exceeds the maximum allowed size.',
+        'Text block exceeds the maximum allowed 5 MB size.',
         413,
         allowedOrigin,
       )
@@ -523,7 +549,9 @@ interface CompleteUploadBody {
 
 /**
  * POST /api/uploads/complete
- * Verifies the uploaded object exists in private Supabase Storage and checks its real byte size.
+ * Verifies the uploaded object exists in private Supabase Storage, checks its real
+ * stored byte size, and inspects leading magic bytes so user-provided MIME types
+ * or renamed video/active-web files are never blindly trusted.
  */
 export async function handleCompleteUpload(
   request: Request,
@@ -608,6 +636,21 @@ export async function handleCompleteUpload(
   const verifiedSize =
     objectHead.sizeBytes > 0 ? objectHead.sizeBytes : item.size_bytes
 
+  if (verifiedSize <= 0) {
+    await deleteObjects(env, [item.object_key])
+    await env.DB.prepare(
+      "UPDATE content_items SET upload_status = 'failed' WHERE id = ?",
+    )
+      .bind(item.id)
+      .run()
+    return errorJsonResponse(
+      'VALIDATION_ERROR',
+      'Uploaded file is empty and was rejected.',
+      400,
+      allowedOrigin,
+    )
+  }
+
   if (verifiedSize > limits.maxFileSizeBytes) {
     await deleteObjects(env, [item.object_key])
     await env.DB.prepare(
@@ -644,10 +687,69 @@ export async function handleCompleteUpload(
     )
   }
 
+  // Magic-byte content inspection (do not blindly trust client MIME types)
+  let verifiedMimeType = item.mime_type
+  try {
+    const headerBytes = await readObjectHeaderBytes(env, item.object_key, 64)
+    if (headerBytes && headerBytes.length > 0) {
+      const inspection = inspectMagicBytes(
+        headerBytes,
+        item.original_filename,
+        item.mime_type,
+      )
+
+      if (inspection.isDisguisedVideo) {
+        await deleteObjects(env, [item.object_key])
+        await env.DB.prepare(
+          "UPDATE content_items SET upload_status = 'failed' WHERE id = ?",
+        )
+          .bind(item.id)
+          .run()
+        logEvent('warn', 'upload.disguised_video_rejected', {
+          dropId: sessionCheck.drop.id,
+          itemId: item.id,
+        })
+        return errorJsonResponse(
+          'UNSUPPORTED_FILE_TYPE',
+          'Video files are not supported by PasteKoRo, even if renamed.',
+          400,
+          allowedOrigin,
+        )
+      }
+
+      if (item.content_type === 'image' && !inspection.isConfirmedImage) {
+        await deleteObjects(env, [item.object_key])
+        await env.DB.prepare(
+          "UPDATE content_items SET upload_status = 'failed' WHERE id = ?",
+        )
+          .bind(item.id)
+          .run()
+        return errorJsonResponse(
+          'UNSUPPORTED_FILE_TYPE',
+          'Uploaded photo did not match a valid image format.',
+          400,
+          allowedOrigin,
+        )
+      }
+
+      if (inspection.isActiveWebContent) {
+        verifiedMimeType = 'application/octet-stream'
+      } else if (inspection.detectedMimeType) {
+        verifiedMimeType = inspection.detectedMimeType
+      }
+    }
+  } catch (error) {
+    logEvent('warn', 'upload.magic_byte_read_skipped', {
+      dropId: sessionCheck.drop.id,
+      itemId: item.id,
+      message: error instanceof Error ? error.message : 'unknown_error',
+    })
+  }
+
   await env.DB.prepare(
-    "UPDATE content_items SET upload_status = 'uploaded', size_bytes = ? WHERE id = ?",
+    "UPDATE content_items SET upload_status = 'uploaded', size_bytes = ?, mime_type = ? WHERE id = ?",
   )
-    .bind(verifiedSize, item.id)
+    .bind(verifiedSize, verifiedMimeType, item.id)
     .run()
 
   return jsonResponse(
@@ -655,6 +757,7 @@ export async function handleCompleteUpload(
       verified: true,
       itemId: item.id,
       sizeBytes: verifiedSize,
+      mimeType: verifiedMimeType,
     },
     200,
     allowedOrigin,
@@ -877,8 +980,9 @@ export async function handleAbortPendingDrop(
 
 /**
  * GET /api/drops/:code
- * Verifies 6-digit access code via keyed HMAC, enforces exact server-side UTC expiration,
- * and returns ordered metadata + text content + short-lived signed image preview URLs.
+ * Verifies 6-digit access code via keyed HMAC, enforces persistent D1-backed
+ * brute-force lockout, checks exact server-side UTC expiration, and returns
+ * ordered metadata + text content + short-lived signed image preview URLs.
  */
 export async function handleGetDropByCode(
   request: Request,
@@ -889,17 +993,33 @@ export async function handleGetDropByCode(
   const missingSecret = requireBackendSecrets(env, allowedOrigin)
   if (missingSecret) return missingSecret
 
-  const rate = checkRateLimit(getClientKey(request, 'lookup'), 25, 60_000)
-  if (!rate.allowed) {
+  const lockout = await checkFailedLookupLockout(request, env)
+  if (!lockout.allowed) {
     return errorJsonResponse(
       'RATE_LIMITED',
-      'Too many lookup attempts. Please wait a moment and try again.',
+      'Too many invalid code attempts. Please wait before trying again.',
       429,
       allowedOrigin,
+      { 'Retry-After': String(lockout.retryAfterSeconds) },
+    )
+  }
+
+  const burst = await enforceRateLimit(request, env, 'lookup', {
+    limit: 30,
+    windowMs: 60_000,
+  })
+  if (!burst.allowed) {
+    return errorJsonResponse(
+      'RATE_LIMITED',
+      'Too many lookup requests. Please wait a moment and try again.',
+      429,
+      allowedOrigin,
+      { 'Retry-After': String(burst.retryAfterSeconds) },
     )
   }
 
   if (!isValid6DigitCode(code)) {
+    await recordFailedLookup(request, env)
     return errorJsonResponse('NOT_FOUND', 'Drop not found', 404, allowedOrigin)
   }
 
@@ -912,6 +1032,7 @@ export async function handleGetDropByCode(
     .first<DropRow>()
 
   if (!drop || drop.status === 'pending') {
+    await recordFailedLookup(request, env)
     return errorJsonResponse('NOT_FOUND', 'Drop not found', 404, allowedOrigin)
   }
 
@@ -949,6 +1070,7 @@ export async function handleGetDropByCode(
     )
   }
 
+  let hasMissingText = false
   const items = await Promise.all(
     rows.map(async (row) => {
       let textContent: string | undefined
@@ -956,7 +1078,11 @@ export async function handleGetDropByCode(
 
       if (row.content_type === 'text') {
         const fetched = await downloadObjectText(env, row.object_key)
-        textContent = fetched ?? ''
+        if (fetched === null) {
+          hasMissingText = true
+        } else {
+          textContent = fetched
+        }
       } else if (row.content_type === 'image') {
         try {
           previewUrl = await createSignedDownloadUrl(
@@ -985,6 +1111,15 @@ export async function handleGetDropByCode(
       }
     }),
   )
+
+  if (hasMissingText) {
+    return errorJsonResponse(
+      'MISSING_FILE',
+      'This content is no longer available',
+      404,
+      allowedOrigin,
+    )
+  }
 
   return jsonResponse(
     {
@@ -1023,13 +1158,17 @@ export async function handleDownloadItem(
   const missingSecret = requireBackendSecrets(env, allowedOrigin)
   if (missingSecret) return missingSecret
 
-  const rate = checkRateLimit(getClientKey(request, 'download'), 60, 60_000)
+  const rate = await enforceRateLimit(request, env, 'download', {
+    limit: 60,
+    windowMs: 60_000,
+  })
   if (!rate.allowed) {
     return errorJsonResponse(
       'RATE_LIMITED',
       'Too many download requests. Please wait a moment and try again.',
       429,
       allowedOrigin,
+      { 'Retry-After': String(rate.retryAfterSeconds) },
     )
   }
 
@@ -1141,13 +1280,17 @@ export async function handleDownloadAll(
   const missingSecret = requireBackendSecrets(env, allowedOrigin)
   if (missingSecret) return missingSecret
 
-  const rate = checkRateLimit(getClientKey(request, 'download-all'), 20, 60_000)
+  const rate = await enforceRateLimit(request, env, 'download_all', {
+    limit: 20,
+    windowMs: 60_000,
+  })
   if (!rate.allowed) {
     return errorJsonResponse(
       'RATE_LIMITED',
       'Too many bulk download requests. Please wait a moment and try again.',
       429,
       allowedOrigin,
+      { 'Retry-After': String(rate.retryAfterSeconds) },
     )
   }
 

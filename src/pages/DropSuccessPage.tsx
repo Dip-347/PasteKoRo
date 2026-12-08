@@ -31,7 +31,7 @@ export function DropSuccessPage() {
   const [copied, setCopied] = useState(false)
 
   const state = (location.state as SuccessLocationState | null) ?? null
-  const isPreview = searchParams.get('preview') === 'demo'
+  const isPreview = import.meta.env.DEV && searchParams.get('preview') === 'demo'
 
   const dropResult: CreatedDropResult | null = state?.createdDrop
     ? state.createdDrop

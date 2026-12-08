@@ -34,7 +34,8 @@ npm run build
 
 - **Phase 1:** Project Foundation & Initial Deployment (completed)
 - **Phase 2:** Complete Frontend Development & Production Deployment (completed)
-- **Phase 3:** Cloudflare Infrastructure Setup — Worker (`pastekoro-api`), D1 (`pastekoro-db` + migrations), strict CORS & HMAC secret configured (R2 bucket activation pending manual Cloudflare Dashboard opt-in)
+- **Phase 3:** Cloudflare Infrastructure Setup — Worker (`pastekoro-api`), D1 (`pastekoro-db` + migrations), Supabase Storage (`pastekoro-storage` private bucket) (completed)
+- **Phase 4:** Backend API & Drop Management — Full Drop lifecycle, CSPRNG + HMAC-SHA256 6-digit codes, D1-backed hashed-IP rate limiting (`0002_rate_limits.sql`), magic-byte content verification, direct signed uploads/downloads, and live frontend integration (completed)
 
 ## Backend Worker (`worker/`)
 

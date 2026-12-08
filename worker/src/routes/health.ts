@@ -10,7 +10,12 @@ interface TableRow {
   name: string
 }
 
-const REQUIRED_TABLES = ['drops', 'content_items', 'upload_sessions'] as const
+const REQUIRED_TABLES = [
+  'drops',
+  'content_items',
+  'upload_sessions',
+  'rate_limits',
+] as const
 
 export async function handleHealthCheck(
   env: WorkerEnv,
@@ -22,7 +27,7 @@ export async function handleHealthCheck(
   try {
     const ping = await env.DB.prepare('SELECT 1 AS ok').first<{ ok: number }>()
     const tablesResult = await env.DB.prepare(
-      "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('drops', 'content_items', 'upload_sessions') ORDER BY name",
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('drops', 'content_items', 'upload_sessions', 'rate_limits') ORDER BY name",
     ).all<TableRow>()
 
     migratedTables = (tablesResult.results ?? []).map((row) => row.name)

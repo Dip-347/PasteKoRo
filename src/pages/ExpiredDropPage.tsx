@@ -6,7 +6,7 @@ import { DROP_LIMITS } from '../constants/appConfig'
 
 export function ExpiredDropPage() {
   const [searchParams] = useSearchParams()
-  const isPreview = searchParams.get('preview') === 'demo'
+  const isPreview = import.meta.env.DEV && searchParams.get('preview') === 'demo'
 
   return (
     <PageLayout>

@@ -36,7 +36,7 @@ type ReceiverState =
 export function ReceiverPage() {
   const { code = '' } = useParams()
   const [searchParams] = useSearchParams()
-  const previewMode = searchParams.get('preview')
+  const previewMode = import.meta.env.DEV ? searchParams.get('preview') : null
 
   const [state, setState] = useState<ReceiverState>({ status: 'loading' })
   const [activeImage, setActiveImage] = useState<ContentItemMetadata | null>(
@@ -282,6 +282,17 @@ export function ReceiverPage() {
             variant="backend-pending"
             title="API connection not configured"
             description="This frontend build does not have VITE_API_BASE_URL configured yet."
+            onRetry={() => void loadDrop()}
+          />
+        )
+      }
+
+      if (error.code === 'RATE_LIMITED') {
+        return (
+          <ErrorStateCard
+            variant="server-error"
+            title="Too many attempts"
+            description={error.message}
             onRetry={() => void loadDrop()}
           />
         )

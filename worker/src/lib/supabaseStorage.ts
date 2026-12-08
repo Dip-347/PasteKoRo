@@ -198,6 +198,36 @@ export async function headObject(
   }
 }
 
+export async function readObjectHeaderBytes(
+  env: WorkerEnv,
+  objectKey: string,
+  maxBytes = 64,
+): Promise<Uint8Array | null> {
+  const { baseUrl, bucket, serviceKey } = getStorageBase(env)
+  const encodedPath = encodeObjectPath(objectKey)
+
+  const response = await fetch(
+    `${baseUrl}/storage/v1/object/authenticated/${encodeURIComponent(bucket)}/${encodedPath}`,
+    {
+      method: 'GET',
+      headers: buildAuthHeaders(serviceKey, {
+        Range: `bytes=0-${Math.max(1, maxBytes - 1)}`,
+      }),
+    },
+  )
+
+  if (response.status === 404 || response.status === 400) {
+    return null
+  }
+
+  if (!response.ok && response.status !== 206) {
+    throw new Error(`SUPABASE_HEADER_READ_FAILED_${response.status}`)
+  }
+
+  const buffer = await response.arrayBuffer()
+  return new Uint8Array(buffer.slice(0, maxBytes))
+}
+
 export async function downloadObjectText(
   env: WorkerEnv,
   objectKey: string,

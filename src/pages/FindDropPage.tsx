@@ -215,49 +215,50 @@ export function FindDropPage() {
           </form>
         </section>
 
-        {/* Clearly separated UI State Previews (Phase 2 only) */}
-        <aside className="mt-6 rounded-2xl border border-slate-200/80 bg-white/80 p-4 text-xs text-slate-600">
-          <p className="flex items-start gap-2">
-            <Info className="mt-0.5 h-4 w-4 shrink-0 text-indigo-600" aria-hidden="true" />
-            <span>
-              <strong className="text-slate-800">
-                UI State Previews (Sample Data Only):
-              </strong>{' '}
-              Real code lookup connects in Phase 4. Preview designed receiver
-              states below:
-            </span>
-          </p>
-          <div className="mt-3 flex flex-wrap gap-2">
-            <Link
-              to="/drop/482915?preview=demo"
-              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-semibold text-slate-700 transition-colors hover:border-indigo-200 hover:text-indigo-700"
-            >
-              <Eye className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Loaded Drop</span>
-            </Link>
-            <Link
-              to="/expired?preview=demo"
-              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-semibold text-slate-700 transition-colors hover:border-amber-300 hover:text-amber-700"
-            >
-              <Eye className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Expired Drop</span>
-            </Link>
-            <Link
-              to="/drop/000000?preview=not-found"
-              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-semibold text-slate-700 transition-colors hover:border-rose-300 hover:text-rose-700"
-            >
-              <Eye className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Invalid / Not Found</span>
-            </Link>
-            <Link
-              to="/drop/999999?preview=error"
-              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-semibold text-slate-700 transition-colors hover:border-rose-300 hover:text-rose-700"
-            >
-              <Eye className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Server Error</span>
-            </Link>
-          </div>
-        </aside>
+        {/* Dev-only UI preview shortcuts (never rendered in production builds) */}
+        {import.meta.env.DEV && (
+          <aside className="mt-6 rounded-2xl border border-slate-200/80 bg-white/80 p-4 text-xs text-slate-600">
+            <p className="flex items-start gap-2">
+              <Info className="mt-0.5 h-4 w-4 shrink-0 text-indigo-600" aria-hidden="true" />
+              <span>
+                <strong className="text-slate-800">
+                  Dev-Only UI State Previews (Sample Data):
+                </strong>{' '}
+                Inspect static receiver/error layouts locally:
+              </span>
+            </p>
+            <div className="mt-3 flex flex-wrap gap-2">
+              <Link
+                to="/drop/482915?preview=demo"
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-semibold text-slate-700 transition-colors hover:border-indigo-200 hover:text-indigo-700"
+              >
+                <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Loaded Drop</span>
+              </Link>
+              <Link
+                to="/expired?preview=demo"
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-semibold text-slate-700 transition-colors hover:border-amber-300 hover:text-amber-700"
+              >
+                <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Expired Drop</span>
+              </Link>
+              <Link
+                to="/drop/000000?preview=not-found"
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-semibold text-slate-700 transition-colors hover:border-rose-300 hover:text-rose-700"
+              >
+                <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Invalid / Not Found</span>
+              </Link>
+              <Link
+                to="/drop/999999?preview=error"
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-semibold text-slate-700 transition-colors hover:border-rose-300 hover:text-rose-700"
+              >
+                <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Server Error</span>
+              </Link>
+            </div>
+          </aside>
+        )}
       </div>
     </PageLayout>
   )
