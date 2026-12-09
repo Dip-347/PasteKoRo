@@ -273,7 +273,7 @@ function createInMemoryD1(): { db: D1Database; state: InMemoryDbState } {
         } else if (query.includes("UPDATE content_items SET upload_status = 'failed'")) {
           const item = state.items.get(String(params[0]))
           if (item) item.upload_status = 'failed'
-        } else if (query.includes('UPDATE drops') && query.includes("status = 'active'")) {
+        } else if (query.includes('UPDATE drops') && query.includes('access_code_hash = ?')) {
           const [codeHash, totalSize, itemCount, createdAt, expiresAt, id] = params as [
             string,
             number,
@@ -293,9 +293,10 @@ function createInMemoryD1(): { db: D1Database; state: InMemoryDbState } {
           }
         } else if (query.includes("UPDATE drops SET status = 'expired'")) {
           const drop = state.drops.get(String(params[0]))
-          if (drop) drop.status = 'expired'
-        } else if (query.includes("UPDATE drops SET status = 'deleting'")) {
-          const drop = state.drops.get(String(params[0]))
+          if (drop && drop.status === 'active') drop.status = 'expired'
+        } else if (query.includes('UPDATE drops') && query.includes("status = 'deleting'")) {
+          const id = String(params[params.length - 1])
+          const drop = state.drops.get(id)
           if (drop) drop.status = 'deleting'
         } else if (query.includes("UPDATE upload_sessions SET status = 'uploading'")) {
           const s = state.sessions.get(String(params[0]))

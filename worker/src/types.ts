@@ -11,6 +11,11 @@ export interface DropRow {
   item_count: number
   created_at: string
   expires_at: string
+  cleanup_lease_owner?: string | null
+  cleanup_lease_expires_at?: string | null
+  cleanup_attempts?: number
+  cleanup_next_retry_at?: string | null
+  cleanup_last_error?: string | null
 }
 
 export interface ContentItemRow {

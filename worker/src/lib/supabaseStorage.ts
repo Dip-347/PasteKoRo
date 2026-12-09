@@ -311,30 +311,140 @@ export async function createSignedDownloadUrl(
   return fullUrl.toString()
 }
 
+export interface DeleteObjectsResult {
+  deletedCount: number
+  missingCount: number
+  subrequestsUsed: number
+  failed: boolean
+  errorCategory?: string
+}
+
+const MAX_DELETE_BATCH_SIZE = 50
+
+export function isValidDropObjectKey(objectKey: string): boolean {
+  if (!objectKey || objectKey.includes('..') || objectKey.includes('\\')) {
+    return false
+  }
+  const segments = objectKey.split('/')
+  return (
+    segments.length >= 3 &&
+    segments[0] === 'drops' &&
+    segments.every((seg) => seg.length > 0)
+  )
+}
+
 export async function deleteObjects(
   env: WorkerEnv,
   objectKeys: string[],
-): Promise<{ deletedCount: number; failed: boolean }> {
+): Promise<DeleteObjectsResult> {
   if (objectKeys.length === 0) {
-    return { deletedCount: 0, failed: false }
+    return {
+      deletedCount: 0,
+      missingCount: 0,
+      subrequestsUsed: 0,
+      failed: false,
+    }
   }
 
-  const { baseUrl, bucket, serviceKey } = getStorageBase(env)
-
-  const response = await fetch(
-    `${baseUrl}/storage/v1/object/${encodeURIComponent(bucket)}`,
-    {
-      method: 'DELETE',
-      headers: buildAuthHeaders(serviceKey, {
-        'Content-Type': 'application/json',
-      }),
-      body: JSON.stringify({ prefixes: objectKeys }),
-    },
-  )
-
-  if (!response.ok) {
-    return { deletedCount: 0, failed: true }
+  const uniqueKeys = Array.from(new Set(objectKeys))
+  for (const key of uniqueKeys) {
+    if (!isValidDropObjectKey(key)) {
+      return {
+        deletedCount: 0,
+        missingCount: 0,
+        subrequestsUsed: 0,
+        failed: true,
+        errorCategory: 'INVALID_OBJECT_KEY',
+      }
+    }
   }
 
-  return { deletedCount: objectKeys.length, failed: false }
+  let baseUrl: string
+  let bucket: string
+  let serviceKey: string
+  try {
+    const config = getStorageBase(env)
+    baseUrl = config.baseUrl
+    bucket = config.bucket
+    serviceKey = config.serviceKey
+  } catch {
+    return {
+      deletedCount: 0,
+      missingCount: 0,
+      subrequestsUsed: 0,
+      failed: true,
+      errorCategory: 'STORAGE_NOT_CONFIGURED',
+    }
+  }
+
+  let deletedCount = 0
+  let missingCount = 0
+  let subrequestsUsed = 0
+
+  for (let i = 0; i < uniqueKeys.length; i += MAX_DELETE_BATCH_SIZE) {
+    const batch = uniqueKeys.slice(i, i + MAX_DELETE_BATCH_SIZE)
+    subrequestsUsed += 1
+
+    let response: Response
+    try {
+      response = await fetch(
+        `${baseUrl}/storage/v1/object/${encodeURIComponent(bucket)}`,
+        {
+          method: 'DELETE',
+          headers: buildAuthHeaders(serviceKey, {
+            'Content-Type': 'application/json',
+          }),
+          body: JSON.stringify({ prefixes: batch }),
+        },
+      )
+    } catch {
+      return {
+        deletedCount,
+        missingCount,
+        subrequestsUsed,
+        failed: true,
+        errorCategory: 'STORAGE_NETWORK_ERROR',
+      }
+    }
+
+    if (response.status === 404) {
+      missingCount += batch.length
+      continue
+    }
+
+    if (!response.ok) {
+      return {
+        deletedCount,
+        missingCount,
+        subrequestsUsed,
+        failed: true,
+        errorCategory: `STORAGE_DELETE_HTTP_${response.status}`,
+      }
+    }
+
+    try {
+      const text = await response.text()
+      if (!text.trim()) {
+        deletedCount += batch.length
+      } else {
+        const parsed: unknown = JSON.parse(text)
+        if (Array.isArray(parsed)) {
+          const batchDeleted = Math.min(batch.length, parsed.length)
+          deletedCount += batchDeleted
+          missingCount += Math.max(0, batch.length - batchDeleted)
+        } else {
+          deletedCount += batch.length
+        }
+      }
+    } catch {
+      deletedCount += batch.length
+    }
+  }
+
+  return {
+    deletedCount,
+    missingCount,
+    subrequestsUsed,
+    failed: false,
+  }
 }

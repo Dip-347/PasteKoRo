@@ -81,7 +81,10 @@ export async function handleHealthCheck(
       timestampUtc: new Date().toISOString(),
       limits: {
         maxFileSizeBytes: Number(env.MAX_FILE_SIZE_BYTES ?? '52428800'),
-        maxDropSizeBytes: Number(env.MAX_DROP_SIZE_BYTES ?? '209715200'),
+        maxDropSizeBytes: Number(env.MAX_DROP_SIZE_BYTES ?? '524288000'),
+        globalStorageQuotaBytes: Number(
+          env.GLOBAL_STORAGE_QUOTA_BYTES ?? '943718400',
+        ),
         expirationDays: Number(env.DROP_EXPIRATION_DAYS ?? '7'),
       },
       bindings: {

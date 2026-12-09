@@ -1,4 +1,9 @@
 import { deleteDropAndStorageObjects } from '../lib/cleanup'
+import {
+  calculateDropLifetime,
+  clampSignedUrlTtlSeconds,
+  isTimestampExpired,
+} from '../lib/expiration'
 import { inspectMagicBytes } from '../lib/fileInspector'
 import { logEvent } from '../lib/logger'
 import {
@@ -63,7 +68,7 @@ async function getGlobalUsedBytes(
   excludeItemId?: string,
 ): Promise<number> {
   const activeDropsRow = await env.DB.prepare(
-    "SELECT COALESCE(SUM(total_size_bytes), 0) AS total FROM drops WHERE status = 'active'",
+    "SELECT COALESCE(SUM(total_size_bytes), 0) AS total FROM drops WHERE status IN ('active', 'expired', 'deleting')",
   ).first<{ total: number }>()
 
   const pendingItemsRow = excludeItemId
@@ -168,7 +173,7 @@ async function verifyActiveUploadSession(
   if (
     session.status === 'completed' ||
     session.status === 'failed' ||
-    Date.now() >= Date.parse(session.expires_at)
+    isTimestampExpired(session.expires_at)
   ) {
     return {
       ok: false,
@@ -235,14 +240,10 @@ export async function handleInitDrop(
 
   const dropId = crypto.randomUUID()
   const uploadSessionId = crypto.randomUUID()
-  const now = new Date()
-  const createdAt = now.toISOString()
-  const sessionExpiresAt = new Date(
-    now.getTime() + UPLOAD_SESSION_TTL_MS,
-  ).toISOString()
-  const placeholderDropExpiresAt = new Date(
-    now.getTime() + limits.expirationDays * 24 * 60 * 60 * 1000,
-  ).toISOString()
+  const nowMs = Date.now()
+  const { createdAt, expiresAt: placeholderDropExpiresAt } =
+    calculateDropLifetime(nowMs, limits.expirationDays)
+  const sessionExpiresAt = new Date(nowMs + UPLOAD_SESSION_TTL_MS).toISOString()
   const pendingHash = `pending:${dropId}`
 
   await env.DB.batch([
@@ -1117,11 +1118,10 @@ export async function handleFinalizeDrop(
     )
   }
 
-  const now = new Date()
-  const createdAt = now.toISOString()
-  const expiresAt = new Date(
-    now.getTime() + limits.expirationDays * 24 * 60 * 60 * 1000,
-  ).toISOString()
+  const { createdAt, expiresAt } = calculateDropLifetime(
+    Date.now(),
+    limits.expirationDays,
+  )
 
   let generatedCode: string | null = null
 
@@ -1303,13 +1303,15 @@ export async function handleGetDropByCode(
     return errorJsonResponse('NOT_FOUND', 'Drop not found', 404, allowedOrigin)
   }
 
+  const nowMs = Date.now()
   if (
-    drop.status === 'expired' ||
-    drop.status === 'deleting' ||
-    Date.now() >= Date.parse(drop.expires_at)
+    drop.status !== 'active' ||
+    isTimestampExpired(drop.expires_at, nowMs)
   ) {
     if (drop.status === 'active') {
-      await env.DB.prepare("UPDATE drops SET status = 'expired' WHERE id = ?")
+      await env.DB.prepare(
+        "UPDATE drops SET status = 'expired' WHERE id = ? AND status = 'active'",
+      )
         .bind(drop.id)
         .run()
     }
@@ -1358,7 +1360,11 @@ export async function handleGetDropByCode(
           previewUrl = await createSignedDownloadUrl(
             env,
             row.object_key,
-            IMAGE_PREVIEW_SIGNED_TTL_SECONDS,
+            clampSignedUrlTtlSeconds(
+              IMAGE_PREVIEW_SIGNED_TTL_SECONDS,
+              drop.expires_at,
+              nowMs,
+            ),
           )
         } catch {
           previewUrl = undefined
@@ -1490,10 +1496,18 @@ export async function handleDownloadItem(
     )
   }
 
+  const nowMs = Date.now()
   if (
     drop.status !== 'active' ||
-    Date.now() >= Date.parse(drop.expires_at)
+    isTimestampExpired(drop.expires_at, nowMs)
   ) {
+    if (drop.status === 'active') {
+      await env.DB.prepare(
+        "UPDATE drops SET status = 'expired' WHERE id = ? AND status = 'active'",
+      )
+        .bind(drop.id)
+        .run()
+    }
     return errorJsonResponse(
       'EXPIRED',
       'This Drop has expired',
@@ -1515,16 +1529,20 @@ export async function handleDownloadItem(
   const wantInlinePreview =
     body?.mode === 'preview' && isSafePreviewMimeType(item.mime_type)
 
+  const signedTtlSeconds = clampSignedUrlTtlSeconds(
+    DOWNLOAD_SIGNED_TTL_SECONDS,
+    drop.expires_at,
+    nowMs,
+  )
+
   const downloadUrl = await createSignedDownloadUrl(
     env,
     item.object_key,
-    DOWNLOAD_SIGNED_TTL_SECONDS,
+    signedTtlSeconds,
     wantInlinePreview ? undefined : item.original_filename,
   )
 
-  const expiresAt = new Date(
-    Date.now() + DOWNLOAD_SIGNED_TTL_SECONDS * 1000,
-  ).toISOString()
+  const expiresAt = new Date(nowMs + signedTtlSeconds * 1000).toISOString()
 
   return jsonResponse(
     {
@@ -1582,10 +1600,18 @@ export async function handleDownloadAll(
     return errorJsonResponse('NOT_FOUND', 'Drop not found', 404, allowedOrigin)
   }
 
+  const nowMs = Date.now()
   if (
     drop.status !== 'active' ||
-    Date.now() >= Date.parse(drop.expires_at)
+    isTimestampExpired(drop.expires_at, nowMs)
   ) {
+    if (drop.status === 'active') {
+      await env.DB.prepare(
+        "UPDATE drops SET status = 'expired' WHERE id = ? AND status = 'active'",
+      )
+        .bind(drop.id)
+        .run()
+    }
     return errorJsonResponse(
       'EXPIRED',
       'This Drop has expired',
@@ -1601,6 +1627,12 @@ export async function handleDownloadAll(
     .all<ContentItemRow>()
   const rows = itemsResult.results ?? []
 
+  const signedTtlSeconds = clampSignedUrlTtlSeconds(
+    DOWNLOAD_SIGNED_TTL_SECONDS,
+    drop.expires_at,
+    nowMs,
+  )
+
   const manifestItems = await Promise.all(
     rows.map(async (row) => ({
       itemId: row.id,
@@ -1609,7 +1641,7 @@ export async function handleDownloadAll(
       downloadUrl: await createSignedDownloadUrl(
         env,
         row.object_key,
-        DOWNLOAD_SIGNED_TTL_SECONDS,
+        signedTtlSeconds,
         row.original_filename,
       ),
     })),

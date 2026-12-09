@@ -1,3 +1,4 @@
+import { runScheduledCleanup } from './lib/cleanup'
 import { handleCorsPreflight, resolveAllowedOrigin } from './lib/cors'
 import { logEvent } from './lib/logger'
 import { errorJsonResponse } from './lib/response'
@@ -41,6 +42,24 @@ export default {
         500,
         allowedOrigin,
       )
+    }
+  },
+
+  async scheduled(
+    controller: ScheduledController,
+    env: WorkerEnv,
+    _ctx: ExecutionContext,
+  ): Promise<void> {
+    void _ctx
+    try {
+      await runScheduledCleanup(env, {
+        trigger: controller.cron || 'scheduled',
+      })
+    } catch (error) {
+      logEvent('error', 'cleanup.scheduled_unhandled_exception', {
+        cron: controller.cron || 'scheduled',
+        message: error instanceof Error ? error.message : 'unknown_error',
+      })
     }
   },
 } satisfies ExportedHandler<WorkerEnv>

@@ -17,6 +17,9 @@
       "migrations_dir": "migrations"
     }
   ],
+  "triggers": {
+    "crons": ["0 * * * *"]
+  },
   "vars": {
     "ENVIRONMENT": "production",
     "ALLOWED_ORIGINS": "https://pastekoro.netlify.app",

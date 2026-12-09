@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Link, useLocation, useSearchParams } from 'react-router-dom'
 import {
   AlertTriangle,
@@ -17,6 +17,7 @@ import { PREVIEW_SAMPLE_SUCCESS } from '../dev/mockDropData'
 import type { CreatedDropResult } from '../types/drop'
 import {
   formatBytes,
+  formatLocalTimestamp,
   formatRemainingLifetime,
   formatUtcTimestamp,
 } from '../utils/formatters'
@@ -29,6 +30,7 @@ export function DropSuccessPage() {
   const location = useLocation()
   const [searchParams] = useSearchParams()
   const [copied, setCopied] = useState(false)
+  const [nowMs, setNowMs] = useState(() => Date.now())
 
   const state = (location.state as SuccessLocationState | null) ?? null
   const isPreview = import.meta.env.DEV && searchParams.get('preview') === 'demo'
@@ -38,6 +40,14 @@ export function DropSuccessPage() {
     : isPreview
       ? PREVIEW_SAMPLE_SUCCESS
       : null
+
+  useEffect(() => {
+    if (!dropResult) return
+    const timer = window.setInterval(() => {
+      setNowMs(Date.now())
+    }, 1000)
+    return () => window.clearInterval(timer)
+  }, [dropResult])
 
   const handleCopyCode = async () => {
     if (!dropResult) return
@@ -141,10 +151,13 @@ export function DropSuccessPage() {
                 <div className="rounded-2xl border border-slate-200/80 bg-slate-50/80 p-4">
                   <p className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-slate-500">
                     <Clock className="h-3.5 w-3.5 text-indigo-600" aria-hidden="true" />
-                    <span>Expires At (UTC)</span>
+                    <span>Expires At (Server UTC)</span>
                   </p>
                   <p className="mt-1.5 text-sm font-bold text-slate-900">
                     {formatUtcTimestamp(dropResult.expiresAt)}
+                  </p>
+                  <p className="mt-0.5 text-xs text-slate-500">
+                    Local: {formatLocalTimestamp(dropResult.expiresAt)}
                   </p>
                 </div>
 
@@ -153,9 +166,13 @@ export function DropSuccessPage() {
                     Remaining Lifetime & Size
                   </p>
                   <p className="mt-1.5 text-sm font-bold text-slate-900">
-                    {formatRemainingLifetime(dropResult.expiresAt)} ·{' '}
-                    {dropResult.itemCount} items (
-                    {formatBytes(dropResult.totalSizeBytes)})
+                    {formatRemainingLifetime(dropResult.expiresAt, nowMs)}
+                  </p>
+                  <p className="mt-0.5 text-xs text-slate-500">
+                    {dropResult.itemCount}{' '}
+                    {dropResult.itemCount === 1 ? 'item' : 'items'} ·{' '}
+                    {formatBytes(dropResult.totalSizeBytes)} · Fixed{' '}
+                    {DROP_LIMITS.expirationDays}-day lifetime
                   </p>
                 </div>
               </div>

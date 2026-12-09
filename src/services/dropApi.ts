@@ -330,7 +330,9 @@ function uploadFileViaTus(
 
     onHandle?.({
       abort: () => {
-        void upload.abort(true)
+        void upload.abort(true).catch(() => {
+          void upload.abort(false)
+        })
         finish({
           ok: false,
           error: {

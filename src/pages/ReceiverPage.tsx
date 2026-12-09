@@ -8,6 +8,7 @@ import {
   Info,
   Loader2,
   Package,
+  PlusCircle,
   ShieldCheck,
 } from 'lucide-react'
 import { ErrorStateCard } from '../components/common/ErrorStateCard'
@@ -51,6 +52,7 @@ export function ReceiverPage() {
   const previewMode = import.meta.env.DEV ? searchParams.get('preview') : null
 
   const [state, setState] = useState<ReceiverState>({ status: 'loading' })
+  const [nowMs, setNowMs] = useState(() => Date.now())
   const [activeImage, setActiveImage] = useState<ContentItemMetadata | null>(
     null,
   )
@@ -124,6 +126,27 @@ export function ReceiverPage() {
     void loadDrop()
   }, [loadDrop])
 
+  useEffect(() => {
+    if (state.status !== 'loaded') return
+    const timer = window.setInterval(() => {
+      setNowMs(Date.now())
+    }, 1000)
+    return () => window.clearInterval(timer)
+  }, [state.status])
+
+  const transitionToExpired = useCallback((message?: string) => {
+    setActiveImage(null)
+    setActiveDoc(null)
+    setActionNotice(null)
+    setState({
+      status: 'error',
+      error: {
+        code: 'EXPIRED',
+        message: message || 'This Drop has expired',
+      },
+    })
+  }, [])
+
   const handleDownloadItem = async (item: ContentItemMetadata) => {
     setActionNotice(null)
     if (state.status !== 'loaded') return
@@ -141,6 +164,10 @@ export function ReceiverPage() {
       'download',
     )
     if (!res.ok) {
+      if (res.error.code === 'EXPIRED') {
+        transitionToExpired(res.error.message)
+        return
+      }
       setActionNotice(res.error.message)
       return
     }
@@ -179,6 +206,10 @@ export function ReceiverPage() {
     )
 
     if (!res.ok) {
+      if (res.error.code === 'EXPIRED') {
+        transitionToExpired(res.error.message)
+        return
+      }
       setActiveDoc({
         item,
         url: null,
@@ -245,6 +276,10 @@ export function ReceiverPage() {
           : { ok: true as const, data: { dropId: state.data.drop.id, items: [] } }
 
       if (!manifestRes.ok) {
+        if (manifestRes.error.code === 'EXPIRED') {
+          transitionToExpired(manifestRes.error.message)
+          return
+        }
         setActionNotice(manifestRes.error.message)
         return
       }
@@ -344,7 +379,16 @@ export function ReceiverPage() {
           <ErrorStateCard
             variant="expired"
             title="This Drop has expired"
-            description="Every PasteKoRo Drop automatically expires after 7 days and its stored content is removed."
+            description="Every PasteKoRo Drop automatically expires after 7 days. Once expired, the access code stops working immediately and all stored content is permanently removed."
+            extraActions={
+              <Link
+                to="/create"
+                className="inline-flex items-center gap-2 rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white shadow-sm shadow-indigo-600/20 transition-colors hover:bg-indigo-700"
+              >
+                <PlusCircle className="h-4 w-4" aria-hidden="true" />
+                <span>Create a New Drop</span>
+              </Link>
+            }
           />
         )
       }
@@ -450,7 +494,7 @@ export function ReceiverPage() {
                 <span className="inline-flex items-center gap-1.5">
                   <Clock className="h-4 w-4 text-indigo-500" aria-hidden="true" />
                   Expires {formatUtcTimestamp(data.drop.expiresAt)} (
-                  {formatRemainingLifetime(data.drop.expiresAt)})
+                  {formatRemainingLifetime(data.drop.expiresAt, nowMs)})
                 </span>
               </div>
             </div>
