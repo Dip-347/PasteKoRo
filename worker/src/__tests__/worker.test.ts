@@ -814,7 +814,7 @@ describe('pastekoro-api Worker with Supabase Storage + D1', () => {
     }
     expect(firstAuth.uploadMethod).toBe('tus')
     expect(firstAuth.resumable?.endpoint).toBe(
-      'https://dmglhbwurtxmepzdlyvl.storage.supabase.co/storage/v1/upload/resumable',
+      'https://dmglhbwurtxmepzdlyvl.storage.supabase.co/storage/v1/upload/resumable/sign',
     )
     expect(firstAuth.resumable?.token).toBe('tus-sig-token')
     expect(firstAuth.resumable?.chunkSizeBytes).toBe(6 * 1024 * 1024)

@@ -89,7 +89,7 @@ export function getResumableUploadEndpoint(env: WorkerEnv): string {
       '.storage.supabase.co',
     )
   }
-  return `${parsed.origin}/storage/v1/upload/resumable`
+  return `${parsed.origin}/storage/v1/upload/resumable/sign`
 }
 
 export async function checkBucketHealth(
