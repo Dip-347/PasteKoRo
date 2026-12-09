@@ -16,6 +16,10 @@ export const DROP_LIMITS = {
   // Per-Drop application cap (500 MB), bounded by backend's 900 MB global safety quota.
   maxDropSizeMB: 500,
   maxDropSizeBytes: 500 * 1024 * 1024,
+  // Existing structural limits matching Worker backend validation.
+  maxBlocksPerDrop: 50,
+  maxItemsPerDrop: 100,
+  maxTextBlockBytes: 5 * 1024 * 1024,
   // Files >= 6 MB use Supabase TUS resumable uploads with 6 MB chunks.
   resumableThresholdBytes: 6 * 1024 * 1024,
   tusChunkSizeBytes: 6 * 1024 * 1024,

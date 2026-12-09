@@ -112,6 +112,20 @@ export async function hashAccessCode(
   return computeHmacHex(`pastekoro:access-code:${code}`, secret)
 }
 
+/**
+ * Constant-time comparison for equal-length hex digests (e.g., HMAC hashes).
+ */
+export function timingSafeEqualHex(a: string, b: string): boolean {
+  if (a.length !== b.length || a.length === 0) {
+    return false
+  }
+  let diff = 0
+  for (let i = 0; i < a.length; i += 1) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i)
+  }
+  return diff === 0
+}
+
 export async function createUploadSessionToken(
   dropId: string,
   sessionId: string,

@@ -51,10 +51,11 @@ export function isPreviewableFile(mimeType: string, filename: string): boolean {
   if ((PREVIEWABLE_DOCUMENT_MIME_TYPES as readonly string[]).includes(normalized)) {
     return true
   }
-  const ext = getFileExtension(filename)
-  if (normalized && normalized !== 'application/octet-stream') {
+  // Never preview server-neutralized application/octet-stream content inline
+  if (normalized) {
     return false
   }
+  const ext = getFileExtension(filename)
   return ['.pdf', '.txt', '.jpg', '.jpeg', '.png', '.webp'].includes(ext)
 }
 
@@ -103,10 +104,16 @@ export function validateDropDraft(blocks: DraftContentBlock[]): DropValidationRe
     errors.push('Add at least one text, photo, or file block before generating an access code.')
   }
 
+  if (blocks.length > DROP_LIMITS.maxBlocksPerDrop) {
+    errors.push(`A Drop can contain at most ${DROP_LIMITS.maxBlocksPerDrop} content blocks.`)
+  }
+
   for (const block of blocks) {
     if (block.type === 'text') {
       if (block.content.trim().length === 0) {
         blockErrors[block.id] = 'This text block is empty. Enter text or remove the block.'
+      } else if (getUtf8ByteLength(block.content) > DROP_LIMITS.maxTextBlockBytes) {
+        blockErrors[block.id] = 'This text block exceeds the maximum 5 MB text limit.'
       } else {
         validItemCount += 1
       }
@@ -143,6 +150,10 @@ export function validateDropDraft(blocks: DraftContentBlock[]): DropValidationRe
     if (!blockHasInvalidItem) {
       validItemCount += block.items.length
     }
+  }
+
+  if (validItemCount > DROP_LIMITS.maxItemsPerDrop) {
+    errors.push(`A Drop can contain at most ${DROP_LIMITS.maxItemsPerDrop} total items.`)
   }
 
   const totalSizeBytes = calculateDraftTotalBytes(blocks)

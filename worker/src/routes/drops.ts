@@ -22,6 +22,7 @@ import {
   isValid6DigitCode,
   sanitizeContentType,
   sanitizeFilename,
+  timingSafeEqualHex,
   verifyUploadSessionToken,
 } from '../lib/security'
 import {
@@ -90,11 +91,33 @@ async function getGlobalUsedBytes(
   return (activeDropsRow?.total ?? 0) + (pendingItemsRow?.total ?? 0)
 }
 
-async function parseJsonBody<T>(request: Request): Promise<T | null> {
+const MAX_STANDARD_JSON_BODY_BYTES = 256 * 1024 // 256 KB cap for metadata JSON bodies
+const MAX_UPLOAD_CREATE_JSON_BODY_BYTES = 6 * 1024 * 1024 // 6 MB cap (supports 5 MB UTF-8 text + JSON escaping)
+
+type ParsedJsonResult<T> =
+  | { ok: true; data: T }
+  | { ok: false; tooLarge: boolean }
+
+async function parseJsonBody<T>(
+  request: Request,
+  maxBytes: number = MAX_STANDARD_JSON_BODY_BYTES,
+): Promise<ParsedJsonResult<T>> {
+  const declaredLen = Number(request.headers.get('Content-Length') ?? '0')
+  if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
+    return { ok: false, tooLarge: true }
+  }
+
   try {
-    return (await request.json()) as T
+    const raw = await request.text()
+    if (new TextEncoder().encode(raw).byteLength > maxBytes) {
+      return { ok: false, tooLarge: true }
+    }
+    if (!raw.trim()) {
+      return { ok: false, tooLarge: false }
+    }
+    return { ok: true, data: JSON.parse(raw) as T }
   } catch {
-    return null
+    return { ok: false, tooLarge: false }
   }
 }
 
@@ -316,15 +339,35 @@ export async function handleCreateUpload(
   const missingSecret = requireBackendSecrets(env, allowedOrigin)
   if (missingSecret) return missingSecret
 
-  const body = await parseJsonBody<CreateUploadBody>(request)
-  if (!body) {
+  const rate = await enforceRateLimit(request, env, 'upload_create', {
+    limit: 120,
+    windowMs: 60_000,
+  })
+  if (!rate.allowed) {
     return errorJsonResponse(
-      'VALIDATION_ERROR',
-      'Invalid JSON request body.',
-      400,
+      'RATE_LIMITED',
+      'Too many upload authorization requests. Please wait a moment and try again.',
+      429,
+      allowedOrigin,
+      { 'Retry-After': String(rate.retryAfterSeconds) },
+    )
+  }
+
+  const parsed = await parseJsonBody<CreateUploadBody>(
+    request,
+    MAX_UPLOAD_CREATE_JSON_BODY_BYTES,
+  )
+  if (!parsed.ok) {
+    return errorJsonResponse(
+      parsed.tooLarge ? 'PAYLOAD_TOO_LARGE' : 'VALIDATION_ERROR',
+      parsed.tooLarge
+        ? 'Request payload exceeds the allowed size limit.'
+        : 'Invalid JSON request body.',
+      parsed.tooLarge ? 413 : 400,
       allowedOrigin,
     )
   }
+  const body = parsed.data
 
   const sessionCheck = await verifyActiveUploadSession(
     env,
@@ -715,8 +758,33 @@ export async function handleRemovePendingItem(
   const missingSecret = requireBackendSecrets(env, allowedOrigin)
   if (missingSecret) return missingSecret
 
-  const body = await parseJsonBody<RemovePendingItemBody>(request)
-  if (!body || !body.itemId) {
+  const rate = await enforceRateLimit(request, env, 'upload_remove', {
+    limit: 120,
+    windowMs: 60_000,
+  })
+  if (!rate.allowed) {
+    return errorJsonResponse(
+      'RATE_LIMITED',
+      'Too many item removal requests. Please wait a moment and try again.',
+      429,
+      allowedOrigin,
+      { 'Retry-After': String(rate.retryAfterSeconds) },
+    )
+  }
+
+  const parsed = await parseJsonBody<RemovePendingItemBody>(request)
+  if (!parsed.ok) {
+    return errorJsonResponse(
+      parsed.tooLarge ? 'PAYLOAD_TOO_LARGE' : 'VALIDATION_ERROR',
+      parsed.tooLarge
+        ? 'Request payload exceeds the allowed size limit.'
+        : 'Invalid JSON request body.',
+      parsed.tooLarge ? 413 : 400,
+      allowedOrigin,
+    )
+  }
+  const body = parsed.data
+  if (!body.itemId) {
     return errorJsonResponse(
       'VALIDATION_ERROR',
       'dropId, uploadSessionId, sessionToken, and itemId are required.',
@@ -782,8 +850,33 @@ export async function handleCompleteUpload(
   const missingSecret = requireBackendSecrets(env, allowedOrigin)
   if (missingSecret) return missingSecret
 
-  const body = await parseJsonBody<CompleteUploadBody>(request)
-  if (!body || !body.itemId) {
+  const rate = await enforceRateLimit(request, env, 'upload_complete', {
+    limit: 120,
+    windowMs: 60_000,
+  })
+  if (!rate.allowed) {
+    return errorJsonResponse(
+      'RATE_LIMITED',
+      'Too many upload completion requests. Please wait a moment and try again.',
+      429,
+      allowedOrigin,
+      { 'Retry-After': String(rate.retryAfterSeconds) },
+    )
+  }
+
+  const parsed = await parseJsonBody<CompleteUploadBody>(request)
+  if (!parsed.ok) {
+    return errorJsonResponse(
+      parsed.tooLarge ? 'PAYLOAD_TOO_LARGE' : 'VALIDATION_ERROR',
+      parsed.tooLarge
+        ? 'Request payload exceeds the allowed size limit.'
+        : 'Invalid JSON request body.',
+      parsed.tooLarge ? 413 : 400,
+      allowedOrigin,
+    )
+  }
+  const body = parsed.data
+  if (!body.itemId) {
     return errorJsonResponse(
       'VALIDATION_ERROR',
       'dropId, uploadSessionId, sessionToken, and itemId are required.',
@@ -927,7 +1020,7 @@ export async function handleCompleteUpload(
   // Magic-byte content inspection (do not blindly trust client MIME types)
   let verifiedMimeType = item.mime_type
   try {
-    const headerBytes = await readObjectHeaderBytes(env, item.object_key, 64)
+    const headerBytes = await readObjectHeaderBytes(env, item.object_key, 256)
     if (headerBytes && headerBytes.length > 0) {
       const inspection = inspectMagicBytes(
         headerBytes,
@@ -1022,15 +1115,32 @@ export async function handleFinalizeDrop(
   const missingSecret = requireBackendSecrets(env, allowedOrigin)
   if (missingSecret) return missingSecret
 
-  const body = await parseJsonBody<FinalizeDropBody>(request)
-  if (!body) {
+  const rate = await enforceRateLimit(request, env, 'finalize', {
+    limit: 30,
+    windowMs: 60_000,
+  })
+  if (!rate.allowed) {
     return errorJsonResponse(
-      'VALIDATION_ERROR',
-      'Invalid JSON request body.',
-      400,
+      'RATE_LIMITED',
+      'Too many Drop finalization attempts. Please wait a moment and try again.',
+      429,
+      allowedOrigin,
+      { 'Retry-After': String(rate.retryAfterSeconds) },
+    )
+  }
+
+  const parsed = await parseJsonBody<FinalizeDropBody>(request)
+  if (!parsed.ok) {
+    return errorJsonResponse(
+      parsed.tooLarge ? 'PAYLOAD_TOO_LARGE' : 'VALIDATION_ERROR',
+      parsed.tooLarge
+        ? 'Request payload exceeds the allowed size limit.'
+        : 'Invalid JSON request body.',
+      parsed.tooLarge ? 413 : 400,
       allowedOrigin,
     )
   }
+  const body = parsed.data
 
   const sessionCheck = await verifyActiveUploadSession(
     env,
@@ -1208,15 +1318,32 @@ export async function handleAbortPendingDrop(
   const missingSecret = requireBackendSecrets(env, allowedOrigin)
   if (missingSecret) return missingSecret
 
-  const body = await parseJsonBody<FinalizeDropBody>(request)
-  if (!body) {
+  const rate = await enforceRateLimit(request, env, 'abort', {
+    limit: 30,
+    windowMs: 60_000,
+  })
+  if (!rate.allowed) {
     return errorJsonResponse(
-      'VALIDATION_ERROR',
-      'Invalid JSON request body.',
-      400,
+      'RATE_LIMITED',
+      'Too many abort requests. Please wait a moment and try again.',
+      429,
+      allowedOrigin,
+      { 'Retry-After': String(rate.retryAfterSeconds) },
+    )
+  }
+
+  const parsed = await parseJsonBody<FinalizeDropBody>(request)
+  if (!parsed.ok) {
+    return errorJsonResponse(
+      parsed.tooLarge ? 'PAYLOAD_TOO_LARGE' : 'VALIDATION_ERROR',
+      parsed.tooLarge
+        ? 'Request payload exceeds the allowed size limit.'
+        : 'Invalid JSON request body.',
+      parsed.tooLarge ? 413 : 400,
       allowedOrigin,
     )
   }
+  const body = parsed.data
 
   const sessionCheck = await verifyActiveUploadSession(
     env,
@@ -1436,6 +1563,17 @@ export async function handleDownloadItem(
   const missingSecret = requireBackendSecrets(env, allowedOrigin)
   if (missingSecret) return missingSecret
 
+  const lockout = await checkFailedLookupLockout(request, env)
+  if (!lockout.allowed) {
+    return errorJsonResponse(
+      'RATE_LIMITED',
+      'Too many invalid code attempts. Please wait before trying again.',
+      429,
+      allowedOrigin,
+      { 'Retry-After': String(lockout.retryAfterSeconds) },
+    )
+  }
+
   const rate = await enforceRateLimit(request, env, 'download', {
     limit: 60,
     windowMs: 60_000,
@@ -1450,9 +1588,21 @@ export async function handleDownloadItem(
     )
   }
 
-  const body = await parseJsonBody<DownloadItemBody>(request)
-  const accessCode = body?.accessCode ?? ''
+  const parsed = await parseJsonBody<DownloadItemBody>(request)
+  if (!parsed.ok) {
+    return errorJsonResponse(
+      parsed.tooLarge ? 'PAYLOAD_TOO_LARGE' : 'VALIDATION_ERROR',
+      parsed.tooLarge
+        ? 'Request payload exceeds the allowed size limit.'
+        : 'Invalid JSON request body.',
+      parsed.tooLarge ? 413 : 400,
+      allowedOrigin,
+    )
+  }
+  const body = parsed.data
+  const accessCode = body.accessCode ?? ''
   if (!isValid6DigitCode(accessCode)) {
+    await recordFailedLookup(request, env)
     return errorJsonResponse(
       'UNAUTHORIZED',
       'Valid 6-digit access code is required to download this file.',
@@ -1487,7 +1637,8 @@ export async function handleDownloadItem(
     .bind(item.drop_id)
     .first<DropRow>()
 
-  if (!drop || drop.access_code_hash !== codeHash) {
+  if (!drop || !timingSafeEqualHex(drop.access_code_hash, codeHash)) {
+    await recordFailedLookup(request, env)
     return errorJsonResponse(
       'FORBIDDEN',
       'Access code does not authorize downloading this file.',
@@ -1571,6 +1722,17 @@ export async function handleDownloadAll(
   const missingSecret = requireBackendSecrets(env, allowedOrigin)
   if (missingSecret) return missingSecret
 
+  const lockout = await checkFailedLookupLockout(request, env)
+  if (!lockout.allowed) {
+    return errorJsonResponse(
+      'RATE_LIMITED',
+      'Too many invalid code attempts. Please wait before trying again.',
+      429,
+      allowedOrigin,
+      { 'Retry-After': String(lockout.retryAfterSeconds) },
+    )
+  }
+
   const rate = await enforceRateLimit(request, env, 'download_all', {
     limit: 20,
     windowMs: 60_000,
@@ -1586,6 +1748,7 @@ export async function handleDownloadAll(
   }
 
   if (!isValid6DigitCode(code)) {
+    await recordFailedLookup(request, env)
     return errorJsonResponse('NOT_FOUND', 'Drop not found', 404, allowedOrigin)
   }
 
@@ -1597,6 +1760,7 @@ export async function handleDownloadAll(
     .first<DropRow>()
 
   if (!drop || drop.status === 'pending') {
+    await recordFailedLookup(request, env)
     return errorJsonResponse('NOT_FOUND', 'Drop not found', 404, allowedOrigin)
   }
 

@@ -224,12 +224,24 @@ export function inspectMagicBytes(
   }
 
   // 5. Active HTML / SVG / Script sniffing (neutralize to octet-stream)
-  const leadingText = asciiSlice(bytes, 0, 64).trimStart().toLowerCase()
+  const bomOffset =
+    bytes.length >= 3 &&
+    bytes[0] === 0xef &&
+    bytes[1] === 0xbb &&
+    bytes[2] === 0xbf
+      ? 3
+      : 0
+  const leadingText = asciiSlice(bytes, bomOffset, 256)
+    .trimStart()
+    .toLowerCase()
   if (
     leadingText.startsWith('<!doctype html') ||
     leadingText.startsWith('<html') ||
     leadingText.startsWith('<script') ||
     leadingText.startsWith('<svg') ||
+    leadingText.startsWith('<iframe') ||
+    leadingText.includes('<script') ||
+    leadingText.includes('<svg') ||
     (leadingText.startsWith('<?xml') && leadingText.includes('<svg'))
   ) {
     return {
@@ -240,10 +252,11 @@ export function inspectMagicBytes(
     }
   }
 
-  // 6. Plain text / CSV / source files fallback
+  // 6. Plain text / CSV / source files fallback (reject binary NUL bytes)
   if (
     declaredMimeType.toLowerCase().startsWith('text/plain') &&
-    filename.toLowerCase().endsWith('.txt')
+    filename.toLowerCase().endsWith('.txt') &&
+    !bytes.includes(0x00)
   ) {
     return {
       isDisguisedVideo: false,

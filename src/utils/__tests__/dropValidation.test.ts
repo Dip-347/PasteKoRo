@@ -90,18 +90,51 @@ describe('dropValidation', () => {
     expect(calculateDraftTotalBytes(validBlocks)).toBe(21)
   })
 
-  it('identifies safely previewable formats vs download-by-default (never SVG/HTML/DOCX)', () => {
+  it('identifies safely previewable formats vs download-by-default (never SVG/HTML/DOCX/neutralized octet-stream)', () => {
     expect(isPreviewableFile('application/pdf', 'doc.pdf')).toBe(true)
     expect(isPreviewableFile('image/png', 'pic.png')).toBe(true)
     expect(isPreviewableFile('text/plain', 'readme.txt')).toBe(true)
     expect(isPreviewableFile('image/svg+xml', 'vector.svg')).toBe(false)
     expect(isPreviewableFile('text/html', 'index.html')).toBe(false)
+    expect(isPreviewableFile('application/octet-stream', 'disguised.txt')).toBe(
+      false,
+    )
+    expect(isPreviewableFile('application/octet-stream', 'disguised.pdf')).toBe(
+      false,
+    )
     expect(
       isPreviewableFile(
         'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
         'paper.docx',
       ),
     ).toBe(false)
+  })
+
+  it('enforces structural 50-block and 5 MB text limits matching backend validation', () => {
+    const fiftyOneBlocks: DraftContentBlock[] = Array.from(
+      { length: 51 },
+      (_, idx) => ({
+        id: `t-${idx}`,
+        type: 'text',
+        title: '',
+        content: 'ok',
+      }),
+    )
+    const tooManyRes = validateDropDraft(fiftyOneBlocks)
+    expect(tooManyRes.isValid).toBe(false)
+    expect(tooManyRes.errors.some((e) => e.includes('50'))).toBe(true)
+
+    const oversizedText: DraftContentBlock[] = [
+      {
+        id: 't-big',
+        type: 'text',
+        title: '',
+        content: 'a'.repeat(5 * 1024 * 1024 + 10),
+      },
+    ]
+    const bigTextRes = validateDropDraft(oversizedText)
+    expect(bigTextRes.isValid).toBe(false)
+    expect(bigTextRes.blockErrors['t-big']).toContain('5 MB')
   })
 
   it('formats byte sizes and remaining lifetimes accurately', () => {
